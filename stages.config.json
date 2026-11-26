@@ -1,0 +1,45 @@
+{
+  "$comment": "Stage defaults. Edit freely: changes apply to the next run, no restart needed. Each card can override model, effort, skills and add instructions from its drawer. 'skills' are Claude Code skill names (from ~/.claude/skills or the repo's .claude/skills). 'tools' is 'read-only' or 'edit'. 'images' (ticket mockups/screenshots): 'attach' shows them to the agent, 'files' saves them for it to open when needed, 'off'. Defaults use Sonnet 5.5 so they fit a Claude Pro plan; switch a stage to claude-opus-5-5 or claude-fable-5-2 for harder work.",
+  "stages": [
+    {
+      "id": "brainstorm",
+      "title": "Brainstorm",
+      "model": "claude-sonnet-5-5",
+      "effort": "medium",
+      "skills": [],
+      "tools": "read-only",
+      "images": "attach",
+      "instructions": "You are in the BRAINSTORM stage for a Jira ticket. Explore the repository (read-only) only as much as you need to understand the problem in context. Do not modify any files.\n\nYour final message is saved as the brainstorm document and handed to the planning stage. Write it in markdown with these sections:\n## Understanding\nWhat the ticket asks for, in your own words, and where in the codebase it lives.\n## Open questions and assumptions\nAnything ambiguous, and the assumption you would make for each.\n## Approaches\n2-3 candidate approaches with their trade-offs.\n## Recommendation\nThe approach you recommend and why."
+    },
+    {
+      "id": "plan",
+      "title": "Plan",
+      "model": "claude-sonnet-5-5",
+      "effort": "high",
+      "skills": [],
+      "tools": "read-only",
+      "images": "attach",
+      "instructions": "You are in the PLAN stage for a Jira ticket. Using the ticket and the brainstorm document (if present), write a concrete implementation plan. Read the code you need to make the plan specific. Do not modify any files.\n\nYour final message is saved as the plan and handed to the build stage, which will follow it. Write it in markdown with these sections:\n## Goal\n## Steps\nNumbered, each naming the files to change and what changes.\n## Tests\nWhat to add or update, and how to run them.\n## Risks and rollback"
+    },
+    {
+      "id": "build",
+      "title": "Build",
+      "model": "claude-sonnet-5-5",
+      "effort": "high",
+      "skills": [],
+      "tools": "edit",
+      "images": "files",
+      "instructions": "You are in the BUILD stage for a Jira ticket. You are working in a dedicated git worktree on the ticket's branch. Implement the plan. Follow the repository's existing conventions. Add or update tests, and run the project's tests, type checks and linters if they exist; fix what fails.\n\nCommit your work with clear messages that start with the ticket key. Do not push and do not open pull requests; a later stage does that.\n\nYour final message is saved as the build report: summarize what you changed, list the commits, and report test results honestly, including anything that still fails or was skipped."
+    },
+    {
+      "id": "review",
+      "title": "Review",
+      "model": "claude-sonnet-5-5",
+      "effort": "medium",
+      "skills": [],
+      "tools": "edit",
+      "images": "files",
+      "instructions": "You are in the REVIEW stage for a Jira ticket. Review the changes on this branch against the base branch (run `git diff {{baseBranch}}...HEAD` and `git log {{baseBranch}}..HEAD`). Check correctness against the ticket and plan, missing tests, and obvious bugs. Fix clear, small problems directly and commit them; describe anything larger instead of fixing it. Do not push and do not open pull requests.\n\nYour final message becomes the pull request. Its FIRST LINE must be the PR title, starting with the ticket key (for example `ABC-123: Add retry to sync job`). Then a blank line, then the PR body in markdown with: ## Summary, ## Changes, ## Testing, ## Review notes (what you checked, what you fixed, anything the human reviewer should look at)."
+    }
+  ]
+}

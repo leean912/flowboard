@@ -1,0 +1,726 @@
+// Runs a workflow stage for a ticket with the Claude Agent SDK.
+import fs from 'node:fs';
+import { EventEmitter } from 'node:events';
+import path from 'node:path';
+import { query, type CanUseTool, type Query, type SDKMessage, type SDKResultMessage, type SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
+import type { Column, LogEvent, RunStatus, StageId, Ticket, TicketDetail, ToolPolicy, Verdict, VerdictCode } from '../shared/types.ts';
+import { isActiveStatus, STAGE_IDS } from '../shared/types.ts';
+import { getTicketDetail } from './jira.ts';
+import { listInstalledPlugins, pluginsForSkills } from './skills.ts';
+import { recordAccount, recordRateLimit, recordRun } from './usage.ts';
+import { answerQuestion, askUser, pendingQuestion } from './questions.ts';
+import { imagesSection, prepareTicketImages, withImages, type PreparedImages } from './images.ts';
+import {
+  addKnownSkills, appendLog, imageModeOf, getCard, getSettings, getStages, readOutput, resetLog, runDir,
+  updateCard, worktreeDir, writeOutput,
+} from './store.ts';
+import {
+  branchName, commitAll, commitsAhead, detectBaseBranch, ensureWorktree, isGitRepo, openDraftPr, removeWorktree,
+} from './git.ts';
+
+/** Feeds user messages into a running session (Agent SDK streaming input mode). */
+class InputChannel implements AsyncIterable<SDKUserMessage> {
+  private queue: SDKUserMessage[] = [];
+  private waiting?: (r: IteratorResult<SDKUserMessage>) => void;
+  closed = false;
+
+  push(text: SDKUserMessage['message']['content']) {
+    if (this.closed) throw new Error('This run has already finished. Send your message as a follow-up instead.');
+    const msg = { type: 'user', message: { role: 'user', content: text }, parent_tool_use_id: null } as SDKUserMessage;
+    if (this.waiting) {
+      const w = this.waiting;
+      this.waiting = undefined;
+      w({ value: msg, done: false });
+    } else this.queue.push(msg);
+  }
+
+  close() {
+    this.closed = true;
+    const w = this.waiting;
+    this.waiting = undefined;
+    w?.({ value: undefined, done: true });
+  }
+
+  [Symbol.asyncIterator](): AsyncIterator<SDKUserMessage> {
+    return {
+      next: () => {
+        if (this.queue.length) return Promise.resolve({ value: this.queue.shift()!, done: false });
+        if (this.closed) return Promise.resolve({ value: undefined, done: true });
+        return new Promise((resolve) => (this.waiting = resolve));
+      },
+    };
+  }
+}
+
+interface ActiveRun {
+  stage: StageId;
+  abort: AbortController;
+  input: InputChannel;
+  query?: Query;
+  paused: boolean;
+}
+
+const active = new Map<string, ActiveRun>();
+
+export function isRunning(key: string) {
+  return active.has(key);
+}
+
+/** Paused, or waiting to resume after a restart: the run isn't finished but has no live process. */
+export function isWaiting(key: string) {
+  return !!detachedStage(key);
+}
+
+// ---------- tool permissions ----------
+// 'Agent' lets skills hand work to subagents; their tool calls go through the same policy.
+const TOOLS: Record<ToolPolicy, string[]> = {
+  'read-only': ['Read', 'Glob', 'Grep', 'Bash', 'TodoWrite', 'WebSearch', 'WebFetch', 'Agent', 'Skill', 'AskUserQuestion'],
+  edit: ['Read', 'Glob', 'Grep', 'Edit', 'Write', 'Bash', 'TodoWrite', 'WebSearch', 'WebFetch', 'Agent', 'Skill', 'AskUserQuestion'],
+};
+// Always allowed by the policy below; Edit/Write/Bash get checked per call.
+const SAFE_TOOLS = new Set(['Read', 'Glob', 'Grep', 'TodoWrite', 'WebSearch', 'WebFetch', 'Skill', 'Agent', 'Task']);
+// Deny rules win over allow rules, including any from the user's own Claude Code settings.
+const DENY_RULES = ['Bash(git push:*)', 'Bash(gh:*)', 'Bash(sudo:*)', 'Bash(git remote:*)', 'Bash(git worktree:*)'];
+
+const READ_ONLY_COMMANDS = [
+  'git log', 'git show', 'git diff', 'git status', 'git blame', 'git branch', 'git rev-parse', 'git ls-files',
+  'git grep', 'ls', 'cat', 'head', 'tail', 'wc', 'find', 'grep', 'rg', 'tree', 'pwd', 'echo', 'sed -n', 'jq',
+  'file', 'sort', 'uniq', 'cut', 'awk',
+];
+
+function isReadOnlyCommand(command: string): boolean {
+  const cmd = command.replace(/\s2>&1/g, '').replace(/\s2>\s*\/dev\/null/g, '');
+  if (/[>`]|\$\(|<\(/.test(cmd)) return false; // redirection or command substitution
+  if (/\s-(delete|exec|execdir|ok)\b/.test(cmd)) return false; // find side effects
+  if (/\bsed\b.*\s-i/.test(cmd) || /\bawk\b.*system\(/.test(cmd)) return false;
+  return cmd
+    .split(/\|\||&&|;|\|/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .every((seg) => READ_ONLY_COMMANDS.some((p) => seg === p || seg.startsWith(p + ' ')));
+}
+
+const DANGEROUS = [
+  /\bgit\s+push\b/, /\bgh\s/, /\bsudo\b/, /\bgit\s+remote\b/, /\bgit\s+worktree\b/, /\bgit\s+config\s+--global\b/,
+  /\brm\s+-[a-zA-Z]*[rf][a-zA-Z]*\s+(\/|~|\$HOME)(\s|$|\/\s*$)/, /\bcurl\b[^|]*\|\s*(ba|z)?sh\b/,
+];
+
+function within(dir: string, file: string): boolean {
+  const rel = path.relative(dir, path.resolve(dir, file));
+  return !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
+function makePolicy(policy: ToolPolicy, cwd: string, who: { key: string; stage: StageId }): CanUseTool {
+  return async (toolName, input, { signal }) => {
+    if (SAFE_TOOLS.has(toolName)) return { behavior: 'allow', updatedInput: input };
+    if (toolName === 'AskUserQuestion') {
+      if (!getSettings().askQuestions) {
+        return { behavior: 'deny', message: 'Asking questions mid-run is turned off. Make a reasonable assumption, continue, and list the question in your final output.' };
+      }
+      return askUser(who.key, who.stage, input, signal); // waits until the user answers
+    }
+    if (toolName === 'Bash') {
+      const command = String(input.command ?? '');
+      if (policy === 'read-only') {
+        return isReadOnlyCommand(command)
+          ? { behavior: 'allow', updatedInput: input }
+          : { behavior: 'deny', message: 'This stage is read-only: only read-only shell commands (git log/diff/show, ls, cat, grep, find...) are allowed. Do not modify anything.' };
+      }
+      const bad = DANGEROUS.find((re) => re.test(command));
+      return bad
+        ? { behavior: 'deny', message: `Blocked by Flowboard policy (${bad.source}). Pushing and opening PRs happen in a later step that the user triggers.` }
+        : { behavior: 'allow', updatedInput: input };
+    }
+    if (toolName === 'Edit' || toolName === 'Write') {
+      if (policy === 'read-only') return { behavior: 'deny', message: 'This stage is read-only. Do not modify files.' };
+      const file = String(input.file_path ?? '');
+      return within(cwd, file)
+        ? { behavior: 'allow', updatedInput: input }
+        : { behavior: 'deny', message: `Only files inside the ticket worktree (${cwd}) may be changed.` };
+    }
+    return { behavior: 'deny', message: `${toolName} is not enabled for this stage.` };
+  };
+}
+
+// ---------- prompts ----------
+const STAGE_TITLES: Record<StageId, string> = {
+  brainstorm: 'Brainstorm (output of the brainstorm stage)',
+  plan: 'Plan (output of the plan stage)',
+  build: 'Build report (output of the build stage)',
+  review: 'Review',
+};
+
+export function buildPrompt(ticket: TicketDetail, stage: StageId, extra?: string, images?: PreparedImages): string {
+  const parts: string[] = [];
+  parts.push(`# ${ticket.key}: ${ticket.summary}`);
+  const meta = [
+    `Type: ${ticket.issueType}`,
+    ticket.priority && `Priority: ${ticket.priority}`,
+    `Status: ${ticket.status}`,
+    ticket.dueDate && `Due: ${ticket.dueDate}`,
+  ].filter(Boolean).join(' · ');
+  const lines = [meta, `Link: ${ticket.url}`];
+  if (ticket.parent) lines.push(`Parent: ${ticket.parent.key} ${ticket.parent.summary}${ticket.parent.issueType ? ` (${ticket.parent.issueType})` : ''}`);
+  if (ticket.labels.length) lines.push(`Labels: ${ticket.labels.join(', ')}`);
+  if (ticket.components.length) lines.push(`Components: ${ticket.components.join(', ')}`);
+  if (ticket.fixVersions.length) lines.push(`Fix versions: ${ticket.fixVersions.join(', ')}`);
+  if (ticket.affectsVersions.length) lines.push(`Affects versions: ${ticket.affectsVersions.join(', ')}`);
+  parts.push(lines.join('\n'));
+  parts.push(`## Description\n\n${ticket.description || '(no description)'}`);
+  if (ticket.environment) parts.push(`## Environment\n\n${ticket.environment}`);
+  // Custom fields often hold acceptance criteria, story points, sprint…
+  const fields = ticket.extraFields.filter((f) => f.value.length < 4000);
+  if (fields.length) {
+    parts.push('## Other fields\n\n' + fields.map((f) => (f.value.includes('\n') ? `**${f.name}:**\n${f.value}` : `**${f.name}:** ${f.value}`)).join('\n'));
+  }
+  if (ticket.subtasks.length) {
+    parts.push('## Subtasks\n\n' + ticket.subtasks.map((s) => `- ${s.key} [${s.status}] ${s.summary}`).join('\n'));
+  }
+  if (ticket.links.length) {
+    parts.push('## Linked issues\n\n' + ticket.links.map((l) => `- ${l.relation} ${l.key} [${l.status}] ${l.summary}`).join('\n'));
+  }
+  const section = images && imagesSection(images);
+  if (section) parts.push(section);
+  const handled = new Set(images?.images.map((i) => i.filename) ?? []);
+  const others = ticket.attachments.filter((a) => !handled.has(a.filename));
+  if (others.length) {
+    parts.push('## Other attachments (in Jira, not downloaded)\n\n' + others.map((a) => `- ${a.filename} (${a.mimeType})`).join('\n'));
+  }
+  if (ticket.comments.length) {
+    const recent = ticket.comments.slice(-15);
+    parts.push(
+      `## Comments (oldest first${recent.length < ticket.comments.length ? `, last ${recent.length} of ${ticket.comments.length}` : ''})\n\n` +
+        recent.map((c) => `**${c.author}** (${c.created.slice(0, 10)}):\n${c.body}`).join('\n\n'),
+    );
+  }
+  for (const prev of STAGE_IDS.slice(0, STAGE_IDS.indexOf(stage))) {
+    const out = readOutput(ticket.key, prev);
+    if (out?.trim()) parts.push(`## ${STAGE_TITLES[prev]}\n\n${out.trim()}`);
+  }
+  if (extra?.trim()) parts.push(`## Additional instructions from the user for this stage\n\n${extra.trim()}`);
+  parts.push(`Carry out the ${stage.toUpperCase()} stage for ${ticket.key} as described in your instructions.`);
+  return parts.join('\n\n');
+}
+
+function followUpPrompt(text: string): string {
+  return `${text}\n\n(When you are done, reply with the complete, updated final output for this stage. It replaces the previous output, so include everything, not just the changes.)`;
+}
+
+function fill(template: string, vars: Record<string, string>): string {
+  return template.replace(/\{\{(\w+)\}\}/g, (_, k: string) => vars[k] ?? '');
+}
+
+// ---------- SDK messages → log lines ----------
+function describeTool(name: string, input: Record<string, unknown>, cwd: string): string {
+  const rel = (p: unknown) => (typeof p === 'string' ? path.relative(cwd, p) || p : '');
+  switch (name) {
+    case 'Read':
+    case 'Edit':
+    case 'Write':
+      return `${name} ${rel(input.file_path)}`;
+    case 'Bash':
+      return `$ ${input.command}`;
+    case 'Grep':
+      return `Grep "${input.pattern}"${input.path ? ` in ${rel(input.path)}` : ''}`;
+    case 'Glob':
+      return `Glob ${input.pattern}`;
+    case 'WebFetch':
+      return `WebFetch ${input.url}`;
+    case 'WebSearch':
+      return `WebSearch "${input.query}"`;
+    case 'Skill':
+      return `Skill: ${input.skill ?? input.command ?? input.name ?? ''}`;
+    case 'TodoWrite': {
+      const todos = (input.todos as { content: string; status: string }[] | undefined) ?? [];
+      const mark = (s: string) => (s === 'completed' ? '✓' : s === 'in_progress' ? '→' : '·');
+      return 'Todos\n' + todos.map((t) => `${mark(t.status)} ${t.content}`).join('\n');
+    }
+    default:
+      return `${name} ${JSON.stringify(input).slice(0, 200)}`;
+  }
+}
+
+function explainApiError(code: string): string {
+  switch (code) {
+    case 'rate_limit':
+      return 'Usage limit reached. On a Claude plan, wait for your limit to reset, or switch this stage to a smaller model (Haiku 5.5) or lower effort.';
+    case 'billing_error':
+      return 'Billing problem: the API key has no credits. Add credits at console.anthropic.com, or remove the key in Settings to use your Claude plan instead.';
+    case 'model_not_found':
+      return 'This model isn’t available to your account or plan. Pick another model in Stage settings.';
+    case 'authentication_failed':
+      return 'Not signed in to Claude. Add an API key in Settings, or sign in to Claude Code on this machine (run `claude` and use /login).';
+    case 'overloaded':
+      return 'Claude is overloaded right now. Try again in a minute.';
+    default:
+      return `API error: ${code}`;
+  }
+}
+
+function toLogEvents(msg: SDKMessage, cwd: string): LogEvent[] {
+  const ts = new Date().toISOString();
+  if (msg.type === 'assistant' && !msg.parent_tool_use_id) {
+    const out: LogEvent[] = [];
+    for (const block of msg.message.content) {
+      if (block.type === 'text' && block.text.trim()) out.push({ ts, kind: 'text', text: block.text });
+      if (block.type === 'tool_use') {
+        out.push({ ts, kind: 'tool', text: describeTool(block.name, block.input as Record<string, unknown>, cwd) });
+      }
+    }
+    if (msg.error) out.push({ ts, kind: 'error', text: explainApiError(msg.error), isError: true });
+    return out;
+  }
+  if (msg.type === 'user' && !msg.parent_tool_use_id && Array.isArray(msg.message.content)) {
+    const out: LogEvent[] = [];
+    for (const block of msg.message.content) {
+      if (block.type !== 'tool_result') continue;
+      const text =
+        typeof block.content === 'string'
+          ? block.content
+          : (block.content ?? []).map((c) => (c.type === 'text' ? c.text : `[${c.type}]`)).join('\n');
+      out.push({ ts, kind: 'tool_result', text: text.length > 1500 ? text.slice(0, 1500) + '\n…' : text, isError: !!block.is_error });
+    }
+    return out;
+  }
+  return [];
+}
+
+// ---------- closing STATUS line (read by the YOLO pipeline) ----------
+const STATUS_RULES: Record<StageId, string> = {
+  brainstorm:
+    'STATUS: READY   (the next stage can proceed; your assumptions are written above)\n' +
+    'STATUS: NEEDS_INPUT: <the one question you need answered>   (only if no safe assumption exists)',
+  plan:
+    'STATUS: READY   (the plan can be built as written)\n' +
+    'STATUS: NEEDS_INPUT: <the one question you need answered>   (only if no safe assumption exists)',
+  build:
+    'STATUS: READY   (implemented and committed; tests pass, or the project has none)\n' +
+    'STATUS: TESTS_FAILING: <short summary of what still fails>\n' +
+    'STATUS: NEEDS_INPUT: <the one question you need answered>',
+  review:
+    'STATUS: APPROVED   (ready for a pull request; you fixed any small issues yourself)\n' +
+    'STATUS: CHANGES_REQUESTED: <short list of what must change>   (problems too big to fix during review)\n' +
+    'STATUS: NEEDS_INPUT: <the one question you need answered>',
+};
+
+function statusInstructions(stage: StageId): string {
+  return (
+    '\n\nEnd your final message with one last line, exactly one of:\n' + STATUS_RULES[stage] +
+    '\nThis line is read by the tool and removed from the saved output. Use NEEDS_INPUT only when you truly cannot continue on a reasonable assumption.'
+  );
+}
+
+const VERDICT_CODES: VerdictCode[] = ['READY', 'NEEDS_INPUT', 'TESTS_FAILING', 'APPROVED', 'CHANGES_REQUESTED'];
+
+/** Pulls the last "STATUS: CODE[: detail]" line out of the agent's final message. */
+export function extractVerdict(text: string): { output: string; verdict?: Verdict } {
+  const lines = text.trimEnd().split('\n');
+  for (let i = lines.length - 1; i >= Math.max(0, lines.length - 6); i--) {
+    const m = lines[i].trim().replace(/^[`*_]+|[`*_]+$/g, '').match(/^STATUS:\s*([A-Z_]+)\s*(?::\s*(.*))?$/);
+    if (m && (VERDICT_CODES as string[]).includes(m[1])) {
+      lines.splice(i, 1);
+      return { output: lines.join('\n').trimEnd() + '\n', verdict: { code: m[1] as VerdictCode, detail: m[2]?.trim() || undefined } };
+    }
+  }
+  return { output: text };
+}
+
+export interface StageFinished {
+  key: string;
+  stage: StageId;
+  status: RunStatus;
+  verdict?: Verdict;
+  error?: string;
+  /** Estimated cost added by this run (follow-ups report cumulative session cost, so this is the difference). */
+  costDelta: number;
+  followUp: boolean;
+}
+
+/** Emits 'finished' (StageFinished) after every stage run ends: done, failed or stopped. */
+export const runEvents = new EventEmitter();
+
+// ---------- running a stage ----------
+/** The summary fields kept on the card; the full ticket is fetched fresh when needed. */
+function ticketFields(t: TicketDetail): Ticket {
+  const { key, projectKey, summary, status, statusCategory, issueType, priority, assignee, updated, url } = t;
+  return { key, projectKey, summary, status, statusCategory, issueType, priority, assignee, updated, url };
+}
+
+interface StartOptions {
+  /** Continue the existing run (after a restart, or a paused run whose process is gone): keep its start time and column. */
+  continueRun?: boolean;
+  /** Count this as a resume after a restart (for the retry limit). */
+  countResume?: boolean;
+  /** Log this as a system line instead of showing the follow-up text as a user message. */
+  systemLog?: string;
+}
+
+export function startStage(key: string, stage: StageId, followUp?: string, opts: StartOptions = {}) {
+  const card = getCard(key);
+  if (!card) throw new Error(`Unknown card ${key}`);
+  if (active.has(key)) throw new Error(`${key} already has a stage running.`);
+  // A run that's paused (or waiting to be resumed) has no process; don't start something else on top of it.
+  const waiting = STAGE_IDS.find((s) => isActiveStatus(card.runs[s]?.status) && !(opts.continueRun && s === stage));
+  if (waiting) {
+    throw new Error(`${key} has a ${waiting} run that is ${card.runs[waiting]!.status === 'paused' ? 'paused' : 'still resuming'}. Resume or stop it first.`);
+  }
+  const def = getStages().find((s) => s.id === stage)!;
+  const ov = card.overrides[stage] ?? {};
+  const model = ov.model || def.model;
+  const effort = ov.effort || def.effort;
+  const skills = ov.skills ?? def.skills;
+  const prev = card.runs[stage];
+  if (followUp && !prev?.sessionId) throw new Error('Run this stage once before sending follow-ups.');
+  if (stage === 'review' && !(card.worktreePath && fs.existsSync(card.worktreePath))) {
+    throw new Error('Run the Build stage first: Review works on the branch Build creates.');
+  }
+
+  const abort = new AbortController();
+  const input = new InputChannel();
+  const run: ActiveRun = { stage, abort, input, paused: false };
+  active.set(key, run);
+  updateCard(key, (c) => {
+    if (!followUp && !opts.continueRun) c.column = stage; // a follow-up refines output without moving the card
+    c.runs[stage] = {
+      stage, status: 'running', model, effort, skills,
+      sessionId: followUp ? prev!.sessionId : undefined,
+      startedAt: opts.continueRun && prev ? prev.startedAt : new Date().toISOString(),
+      hasOutput: followUp ? prev?.hasOutput : false,
+      resumes: opts.countResume ? (prev?.resumes ?? 0) + 1 : opts.continueRun ? prev?.resumes : undefined,
+    };
+  });
+  if (!followUp && !opts.continueRun) resetLog(key, stage);
+  const log = (kind: LogEvent['kind'], text: string, isError = false) =>
+    appendLog(key, stage, { ts: new Date().toISOString(), kind, text, isError });
+  if (opts.systemLog) log('system', opts.systemLog);
+  else if (followUp) log('user', followUp);
+
+  let finished: StageFinished | undefined;
+  void (async () => {
+    let result: SDKResultMessage | undefined;
+    try {
+      const settings = getSettings();
+      const ticket = await getTicketDetail(key);
+      updateCard(key, (c) => (c.ticket = ticketFields(ticket)));
+
+      const repo = settings.repos[ticket.projectKey];
+      const repoOk = !!repo && (await isGitRepo(repo));
+      let cwd: string;
+      let projectConfigRoot: string | undefined;
+      const current = getCard(key)!;
+
+      if (def.tools === 'edit') {
+        if (!repoOk) throw new Error(`No git repository is mapped for project ${ticket.projectKey}. Add it in Settings.`);
+        const base = current.baseBranch ?? (await detectBaseBranch(repo, settings.baseBranch));
+        const branch = current.branch ?? branchName(settings.branchPrefix, key, ticket.summary);
+        const worktree = current.worktreePath ?? worktreeDir(key);
+        if (!fs.existsSync(worktree)) log('system', `Creating worktree on branch ${branch} from ${base}`);
+        await ensureWorktree({ repo, worktree, branch, base });
+        updateCard(key, (c) => Object.assign(c, { repoPath: repo, baseBranch: base, branch, worktreePath: worktree }));
+        cwd = worktree;
+        projectConfigRoot = repo;
+      } else if (current.worktreePath && fs.existsSync(current.worktreePath)) {
+        cwd = current.worktreePath;
+        projectConfigRoot = repo;
+      } else if (repoOk) {
+        cwd = repo;
+      } else {
+        cwd = path.join(runDir(key), 'workspace');
+        fs.mkdirSync(cwd, { recursive: true });
+        log('system', `No repository mapped for ${ticket.projectKey}: working from the ticket only. Map one in Settings for code context.`);
+      }
+
+      const c = getCard(key)!;
+      let instructions = fill(def.instructions, { key, baseBranch: c.baseBranch ?? 'main', branch: c.branch ?? '' });
+      instructions += statusInstructions(stage);
+      if (skills.length) {
+        instructions +=
+          `\n\nThe user chose these skills for this stage: ${skills.map((s) => `\`${s}\``).join(', ')}. ` +
+          'Before doing anything else, invoke each of them with the Skill tool and follow their guidance for this stage. ' +
+          'Your final message must still follow the output format above. ' +
+          (getSettings().askQuestions
+            ? 'If a skill tells you to ask the user something, use the AskUserQuestion tool.'
+            : 'If a skill tells you to ask the user questions, do not wait: make a reasonable assumption, keep going, and list the questions in your final output.');
+      }
+      instructions += getSettings().askQuestions
+        ? '\n\nIf you need a decision from the user that you cannot safely assume (it changes what you build, or guessing wrong would waste the work), ' +
+          'ask with the AskUserQuestion tool: the user answers from the dashboard or their phone, and you wait for the answer. ' +
+          'Ask only when it matters, and group related questions into one call; for small things make a reasonable assumption and note it in your output.'
+        : '';
+      const env: Record<string, string | undefined> = { ...process.env, CLAUDE_AGENT_SDK_CLIENT_APP: 'flowboard/0.1.0' };
+      if (settings.anthropicApiKey) env.ANTHROPIC_API_KEY = settings.anthropicApiKey;
+
+      // Plugin skills ("plugin:skill") need their plugin loaded, even in repos it isn't installed for.
+      const plugins = pluginsForSkills(skills, repoOk ? repo : undefined);
+      const installed = new Set(listInstalledPlugins().map((p) => p.name));
+      const missing = skills.filter((s) => s.includes(':') && !installed.has(s.split(':')[0]));
+      if (missing.length) log('system', `Not installed, skipped: ${missing.join(', ')}. Install the plugin in Claude Code (/plugin) first.`, true);
+
+      log('system', `Starting ${def.title} · ${model} · effort ${effort}${skills.length ? ` · skills: ${skills.join(', ')}` : ''}`);
+      if (plugins.length) log('system', `Loading plugin${plugins.length > 1 ? 's' : ''}: ${plugins.map((p) => path.basename(path.dirname(p.path))).join(', ')}`);
+      // Ticket images: only for a new session; follow-ups and resumes already have them in their history.
+      let prepared: PreparedImages = { images: [], skipped: [] };
+      if (!followUp) {
+        prepared = await prepareTicketImages(ticket, imageModeOf(def));
+        const shown = prepared.images.filter((i) => i.inline).map((i) => i.filename);
+        const files = prepared.images.filter((i) => !i.inline).map((i) => i.filename);
+        if (shown.length) log('system', `🖼 Showing ${shown.length} ticket image${shown.length > 1 ? 's' : ''} to the agent: ${shown.join(', ')}`);
+        if (files.length) log('system', `🖼 Saved ${files.length} ticket image${files.length > 1 ? 's' : ''} for the agent to open: ${files.join(', ')}`);
+        if (prepared.skipped.length) log('system', `🖼 Not included: ${prepared.skipped.join(', ')}`);
+      }
+      input.push(
+        followUp
+          ? followUpPrompt(followUp)
+          : withImages(buildPrompt(ticket, stage, ov.extraInstructions, prepared), prepared),
+      );
+      const q = query({
+        prompt: input, // streaming input: lets the user send messages, pause and resume mid-run
+        options: {
+          cwd,
+          projectConfigRoot,
+          model,
+          effort,
+          skills,
+          resume: followUp ? prev!.sessionId : undefined,
+          abortController: abort,
+          systemPrompt: { type: 'preset', preset: 'claude_code', append: instructions },
+          tools: TOOLS[def.tools],
+          disallowedTools: DENY_RULES,
+          permissionMode: 'default',
+          canUseTool: makePolicy(def.tools, cwd, { key, stage }),
+          plugins,
+          additionalDirectories: prepared.dir ? [prepared.dir] : undefined,
+          env,
+        },
+      });
+      run.query = q;
+      void q.accountInfo().then((a) => recordAccount(a.subscriptionType)).catch(() => {});
+
+      for await (const msg of q) {
+        if (msg.type === 'system' && msg.subtype === 'init') {
+          updateCard(key, (card) => card.runs[stage] && (card.runs[stage]!.sessionId = msg.session_id));
+          addKnownSkills(msg.skills ?? []);
+          for (const e of msg.plugin_errors ?? []) log('system', `Plugin ${e.plugin} didn't load: ${e.message}`, true);
+          if (process.env.FLOWBOARD_DEBUG) log('system', `[debug] tools: ${msg.tools.join(', ')} | skills: ${(msg.skills ?? []).join(', ')}`);
+          const unavailable = skills.filter((s) => !(msg.skills ?? []).includes(s));
+          if (unavailable.length && msg.skills) log('system', `Skills not available in this session: ${unavailable.join(', ')}`, true);
+        }
+        for (const ev of toLogEvents(msg, cwd)) appendLog(key, stage, ev);
+        if (msg.type === 'rate_limit_event') recordRateLimit(msg.rate_limit_info);
+        if (msg.type === 'result') {
+          result = msg;
+          recordRun(msg.session_id, msg.modelUsage);
+          // Paused: keep the session open until the user resumes, sends a message or stops.
+          if (run.paused) continue;
+          // The user sent messages that haven't been answered yet: another turn follows.
+          if ((msg.queued_turn_count ?? 0) > 0) continue;
+          input.close(); // done: let the session end
+        }
+      }
+
+      if (abort.signal.aborted) throw new Error('Stopped by user.');
+      if (!result) throw new Error('The agent stopped without returning a result.');
+      if (result.subtype !== 'success' || result.is_error) {
+        const detail = result.subtype === 'success' ? result.result : result.errors.join('; ');
+        throw new Error(`Agent run ended with ${result.subtype}${detail ? `: ${detail}` : ''}`);
+      }
+
+      const { output, verdict } = extractVerdict(result.result);
+      writeOutput(key, stage, output);
+      if (verdict) log('system', `Status: ${verdict.code}${verdict.detail ? ` · ${verdict.detail}` : ''}`);
+      if (stage === 'build' && (await commitAll(cwd, `${key}: ${ticket.summary}`))) {
+        log('system', 'Committed changes the agent left uncommitted.');
+      }
+      log('result', `Done in ${result.num_turns} turns · $${result.total_cost_usd.toFixed(2)}`);
+      updateCard(key, (card) => {
+        Object.assign(card.runs[stage]!, {
+          status: 'done', endedAt: new Date().toISOString(), costUsd: result!.total_cost_usd, turns: result!.num_turns,
+          hasOutput: true, error: undefined, verdict,
+        });
+      });
+      finished = {
+        key, stage, status: 'done', verdict, followUp: !!followUp,
+        costDelta: result.total_cost_usd - (followUp ? prev?.costUsd ?? 0 : 0),
+      };
+    } catch (err) {
+      const cancelled = abort.signal.aborted;
+      const message = cancelled ? 'Stopped by user.' : (err as Error).message;
+      log('error', message, !cancelled);
+      updateCard(key, (card) => {
+        Object.assign(card.runs[stage]!, {
+          status: cancelled ? 'cancelled' : 'failed', endedAt: new Date().toISOString(), error: message,
+          costUsd: result?.total_cost_usd ?? card.runs[stage]!.costUsd, verdict: undefined,
+        });
+      });
+      finished = {
+        key, stage, status: cancelled ? 'cancelled' : 'failed', error: message, followUp: !!followUp,
+        costDelta: result ? result.total_cost_usd - (followUp ? prev?.costUsd ?? 0 : 0) : 0,
+      };
+    } finally {
+      input.close();
+      active.delete(key);
+      // After cleanup, so a listener can start the next stage right away.
+      if (finished) setImmediate(() => runEvents.emit('finished', finished));
+    }
+  })();
+}
+
+/** The stage whose run is paused or waiting to resume, but has no live process (e.g. after a restart). */
+function detachedStage(key: string): StageId | undefined {
+  if (active.has(key)) return undefined;
+  const card = getCard(key);
+  return card ? STAGE_IDS.find((s) => isActiveStatus(card.runs[s]?.status)) : undefined;
+}
+
+/** Picks a detached run back up from its saved session (or starts it over if it never got one). */
+function continueDetached(key: string, stage: StageId, text: string, systemLog?: string) {
+  const prev = getCard(key)!.runs[stage]!;
+  if (prev.sessionId) startStage(key, stage, text, { continueRun: true, systemLog });
+  else startStage(key, stage, undefined, { continueRun: true, systemLog: systemLog ?? 'Starting over: the run had not begun its session yet.' });
+}
+
+function markDetachedEnded(key: string, stage: StageId, status: 'failed' | 'cancelled', message: string) {
+  updateCard(key, (c) => {
+    Object.assign(c.runs[stage]!, { status, error: message, endedAt: new Date().toISOString() });
+  });
+  appendLog(key, stage, { ts: new Date().toISOString(), kind: 'error', text: message, isError: status === 'failed' });
+  const finished: StageFinished = { key, stage, status, error: message, costDelta: 0, followUp: true };
+  setImmediate(() => runEvents.emit('finished', finished));
+}
+
+export function stopStage(key: string) {
+  const run = active.get(key);
+  if (run) {
+    run.abort.abort();
+    run.input.close();
+    return;
+  }
+  const stage = detachedStage(key);
+  if (stage) markDetachedEnded(key, stage, 'cancelled', 'Stopped by user.');
+}
+
+function activeRun(key: string): ActiveRun {
+  const run = active.get(key);
+  if (!run) throw new Error(`${key} has no running agent.`);
+  return run;
+}
+
+/** Sends a message to a running (or paused) agent. It reads it after its current step. */
+export function steerStage(key: string, text: string) {
+  // While the agent waits on a question, a message to it is the answer.
+  if (pendingQuestion(key)) {
+    answerQuestion(key, { text });
+    return;
+  }
+  const detached = detachedStage(key);
+  if (detached) return continueDetached(key, detached, text);
+  const run = activeRun(key);
+  run.input.push(text);
+  appendLog(key, run.stage, { ts: new Date().toISOString(), kind: 'user', text });
+  if (run.paused) {
+    run.paused = false;
+    updateCard(key, (c) => c.runs[run.stage] && (c.runs[run.stage]!.status = 'running'));
+  }
+}
+
+/** Stops the current step but keeps the session open, so it can continue with full context. */
+export async function pauseStage(key: string) {
+  const run = activeRun(key);
+  if (run.paused) return;
+  if (!run.query) throw new Error('The agent is still starting. Try again in a moment.');
+  run.paused = true;
+  updateCard(key, (c) => c.runs[run.stage] && (c.runs[run.stage]!.status = 'paused'));
+  appendLog(key, run.stage, { ts: new Date().toISOString(), kind: 'system', text: 'Paused. Resume, send a message, or stop.' });
+  await run.query.interrupt();
+}
+
+export function resumeStage(key: string) {
+  const detached = detachedStage(key);
+  if (detached) return continueDetached(key, detached, 'Continue where you left off.', 'Resumed.');
+  const run = activeRun(key);
+  if (!run.paused) return;
+  run.paused = false;
+  run.input.push('Continue where you left off.');
+  appendLog(key, run.stage, { ts: new Date().toISOString(), kind: 'system', text: 'Resumed.' });
+  updateCard(key, (c) => c.runs[run.stage] && (c.runs[run.stage]!.status = 'running'));
+}
+
+export function moveCard(key: string, to: Column) {
+  if (active.has(key)) throw new Error(`${key} is running. Stop it or wait for it to finish.`);
+  const waiting = detachedStage(key);
+  if (waiting) throw new Error(`${key}'s ${waiting} run is ${getCard(key)!.runs[waiting]!.status}. Resume or stop it first.`);
+  if (to === 'todo' || to === 'done') {
+    updateCard(key, (c) => (c.column = to));
+    return;
+  }
+  startStage(key, to);
+}
+
+/** Pushes the branch and opens a draft PR from the review output. */
+export async function openPr(key: string): Promise<string> {
+  const card = getCard(key);
+  if (!card) throw new Error(`Unknown card ${key}`);
+  if (active.has(key)) throw new Error(`${key} is running.`);
+  if (!card.worktreePath || !card.branch || !card.baseBranch) throw new Error('Run Build and Review first.');
+  const review = readOutput(key, 'review');
+  if (!review?.trim()) throw new Error('Run the Review stage first: its output becomes the PR description.');
+
+  const [firstLine, ...rest] = review.trim().split('\n');
+  let title = firstLine.replace(/^#+\s*/, '').replace(/^\*\*(.*)\*\*$/, '$1').trim();
+  if (!title.includes(key)) title = `${key}: ${title}`;
+  const body = `${rest.join('\n').trim()}\n\n---\nJira: ${card.ticket.url}\n\n_Opened from Flowboard._`;
+
+  await commitAll(card.worktreePath, `${key}: review fixes`);
+  if ((await commitsAhead(card.worktreePath, card.baseBranch)) === 0) throw new Error('The branch has no commits to open a PR with.');
+  const url = await openDraftPr({ cwd: card.worktreePath, branch: card.branch, base: card.baseBranch, title, body });
+  updateCard(key, (c) => {
+    c.prUrl = url;
+    c.prState = 'DRAFT';
+    c.cleanedUpAt = undefined;
+    c.cleanupNote = undefined;
+  });
+  appendLog(key, 'review', { ts: new Date().toISOString(), kind: 'result', text: `Draft PR opened: ${url}` });
+  return url;
+}
+
+/** Back to To Do: removes the worktree (the branch is kept) and clears runs and outputs. */
+export async function resetCard(key: string) {
+  const card = getCard(key);
+  if (!card) throw new Error(`Unknown card ${key}`);
+  if (active.has(key)) throw new Error(`${key} is running.`);
+  if (card.repoPath && card.worktreePath && fs.existsSync(card.worktreePath)) {
+    await removeWorktree(card.repoPath, card.worktreePath);
+  }
+  fs.rmSync(runDir(key), { recursive: true, force: true });
+  updateCard(key, (c) => {
+    Object.assign(c, { column: 'todo', runs: {}, worktreePath: undefined, branch: undefined, baseBranch: undefined, prUrl: undefined, pipeline: undefined, prState: undefined, mergedAt: undefined, cleanedUpAt: undefined, cleanupNote: undefined });
+  });
+}
+
+// ---------- after a restart ----------
+const MAX_RESUMES = 5;
+const RESUME_TEXT =
+  'Flowboard was restarted while you were working, so your last step may have been cut off. ' +
+  'Continue the task from where you stopped: first check the current state (for example `git status`, ' +
+  'or re-read the files you were editing), then carry on.';
+
+/** Resumes runs that were running when the server stopped, from their saved Claude Code sessions. */
+export function resumeInterruptedRuns(list: { key: string; stage: StageId }[]) {
+  for (const { key, stage } of list) {
+    const prev = getCard(key)?.runs[stage];
+    if (prev?.status !== 'running' || active.has(key)) continue;
+    const attempt = (prev.resumes ?? 0) + 1;
+    if (attempt > MAX_RESUMES) {
+      markDetachedEnded(key, stage, 'failed', `Interrupted by ${MAX_RESUMES} restarts in a row, so it wasn't resumed again. Re-run it or send a follow-up.`);
+      continue;
+    }
+    const note = `⟳ Flowboard restarted: resuming this run${attempt > 1 ? ` (attempt ${attempt})` : ''}.`;
+    try {
+      if (prev.sessionId) startStage(key, stage, RESUME_TEXT, { continueRun: true, countResume: true, systemLog: note });
+      else startStage(key, stage, undefined, { continueRun: true, countResume: true, systemLog: `${note} It hadn't started its session yet, so it starts over.` });
+    } catch (err) {
+      markDetachedEnded(key, stage, 'failed', `Couldn't resume after a restart: ${(err as Error).message}`);
+    }
+  }
+}
+

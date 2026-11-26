@@ -1,0 +1,29 @@
+# Dependencies and build output
+node_modules/
+web/dist/
+*.tsbuildinfo
+coverage/
+
+# Local state: credentials, cards, run logs, stage outputs, git worktrees, Telegram history.
+# Also covers copies like .flowboard-test/. Never commit or share these.
+.flowboard*/
+
+# Secrets (keep the example file)
+.env
+.env.*
+!.env.example
+
+# Personal Claude Code settings for this repo (shared skills in .claude/skills are fine to commit)
+.claude/settings.local.json
+
+# Logs
+*.log
+npm-debug.log*
+
+# Editors and OS
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db
+Desktop.ini
