@@ -343,7 +343,26 @@ export interface TelegramHistoryEntry {
   kind?: 'message' | 'button';
 }
 
+/**
+ * A plain-language Telegram message being answered: a short Claude agent with Flowboard's actions
+ * as its only tools. Shown in the Agents bar while it works and for a few seconds after.
+ */
+export interface ChatRun {
+  id: string;
+  source: 'telegram';
+  /** The message it is answering. */
+  prompt: string;
+  model: string;
+  effort: Effort;
+  status: Extract<RunStatus, 'running' | 'done' | 'failed' | 'cancelled'>;
+  startedAt: string;
+  endedAt?: string;
+  log: LogEvent[];
+}
+
 export type ServerEvent =
+  | { type: 'chatRun'; run: ChatRun }
+  | { type: 'chatRunRemoved'; id: string }
   | { type: 'telegramMessage'; message: TelegramHistoryEntry }
   | { type: 'telegram'; telegram: TelegramPublic }
   | { type: 'usage'; usage: UsageSummary }

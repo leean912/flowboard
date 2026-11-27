@@ -5,6 +5,8 @@ import os from 'node:os';
 import { createSdkMcpServer, query, tool, type SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 import { z } from 'zod';
 import { COLUMNS } from '../../shared/types.ts';
+import { startChatRun } from '../chat-runs.ts';
+import { toLogEvents } from '../runner.ts';
 import { getSettings } from '../store.ts';
 import { recordRateLimit, recordRun } from '../usage.ts';
 import * as A from './actions.ts';
@@ -93,7 +95,10 @@ function systemPrompt(): string {
   ].join(' ');
 }
 
-/** Answers one Telegram message. Keeps a short conversation memory so "move it to plan" works. */
+/**
+ * Answers one Telegram message. Keeps a short conversation memory so "move it to plan" works.
+ * The run shows in the dashboard's Agents bar, where it can be stopped.
+ */
 export async function chat(text: string, ctx: ChatContext): Promise<string> {
   if (Date.now() - session.lastAt > IDLE_RESET_MS || session.turns >= MAX_TURNS_PER_SESSION) resetChat();
   const settings = getSettings();
@@ -106,34 +111,53 @@ export async function chat(text: string, ctx: ChatContext): Promise<string> {
     yield { type: 'user', message: { role: 'user', content: text }, parent_tool_use_id: null } as SDKUserMessage;
   }
 
-  const q = query({
-    prompt: input(),
-    options: {
-      model: MODEL,
-      effort: 'low',
-      systemPrompt: systemPrompt(),
-      tools: [], // no file or shell tools: only Flowboard's
-      mcpServers: { flowboard: server },
-      allowedTools: tools.map((t) => `mcp__flowboard__${t.name}`),
-      settingSources: [], // don't load the user's Claude Code settings, plugins or MCP servers here
-      cwd: os.tmpdir(),
-      resume: session.id,
-      maxTurns: 10,
-      env,
-    },
-  });
-
+  const cwd = os.tmpdir();
+  const run = startChatRun({ source: 'telegram', prompt: text, model: MODEL, effort: 'low' });
   let reply = '';
-  for await (const msg of q) {
-    if (msg.type === 'system' && msg.subtype === 'init') session.id = msg.session_id;
-    if (msg.type === 'rate_limit_event') recordRateLimit(msg.rate_limit_info);
-    if (msg.type === 'result') {
-      recordRun(msg.session_id, msg.modelUsage);
-      if (msg.subtype === 'success') reply = msg.result;
-      else reply = `Sorry, that didn't work (${msg.subtype}).`;
+  let failed = false;
+  try {
+    const q = query({
+      prompt: input(),
+      options: {
+        model: MODEL,
+        effort: 'low',
+        systemPrompt: systemPrompt(),
+        tools: [], // no file or shell tools: only Flowboard's
+        mcpServers: { flowboard: server },
+        allowedTools: tools.map((t) => `mcp__flowboard__${t.name}`),
+        settingSources: [], // don't load the user's Claude Code settings, plugins or MCP servers here
+        cwd,
+        resume: session.id,
+        maxTurns: 10,
+        abortController: run.abortController,
+        env,
+      },
+    });
+    for await (const msg of q) {
+      if (msg.type === 'system' && msg.subtype === 'init') session.id = msg.session_id;
+      if (msg.type === 'rate_limit_event') recordRateLimit(msg.rate_limit_info);
+      for (const ev of toLogEvents(msg, cwd)) run.log(ev);
+      if (msg.type === 'result') {
+        recordRun(msg.session_id, msg.modelUsage);
+        if (msg.subtype === 'success') reply = msg.result;
+        else {
+          failed = true;
+          reply = `Sorry, that didn't work (${msg.subtype}).`;
+        }
+      }
+    }
+  } catch (err) {
+    if (!run.stopped) {
+      run.finish('failed', (err as Error).message);
+      throw err;
     }
   }
   session.lastAt = Date.now();
   session.turns += 1;
+  if (run.stopped) {
+    run.finish('cancelled', 'Stopped from the dashboard.');
+    return '⏹ Stopped from the Flowboard dashboard before replying.';
+  }
+  run.finish(failed ? 'failed' : 'done', failed ? reply : 'Reply sent to Telegram.');
   return reply.trim() || 'Done.';
 }

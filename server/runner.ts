@@ -236,6 +236,11 @@ function describeTool(name: string, input: Record<string, unknown>, cwd: string)
       return 'Todos\n' + todos.map((t) => `${mark(t.status)} ${t.content}`).join('\n');
     }
     default:
+      if (name.startsWith('mcp__')) {
+        // mcp__flowboard__move_ticket {"ticket":"890","to":"plan"} → move_ticket(ticket: 890, to: plan)
+        const args = Object.entries(input).map(([k, v]) => `${k}: ${typeof v === 'string' ? v : JSON.stringify(v)}`);
+        return `${name.replace(/^mcp__.+?__/, '')}(${args.join(', ')})`.slice(0, 300);
+      }
       return `${name} ${JSON.stringify(input).slice(0, 200)}`;
   }
 }
@@ -257,7 +262,7 @@ function explainApiError(code: string): string {
   }
 }
 
-function toLogEvents(msg: SDKMessage, cwd: string): LogEvent[] {
+export function toLogEvents(msg: SDKMessage, cwd: string): LogEvent[] {
   const ts = new Date().toISOString();
   if (msg.type === 'assistant' && !msg.parent_tool_use_id) {
     const out: LogEvent[] = [];

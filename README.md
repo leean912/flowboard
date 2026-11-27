@@ -162,6 +162,10 @@ paused agent. Click one to:
 - **Pause** / **Resume**: stop the current step but keep the session and its context.
 - **Stop**: end the run; work done so far stays in the worktree.
 
+Replies to your [Telegram](#telegram) messages appear here too, as **Telegram · Chat reply** tiles,
+while they work and for 20 seconds after. Click one to see what it did (e.g.
+`move_ticket(ticket: 890, to: plan)`) or **Stop** it before it replies.
+
 ### Telegram
 
 Chat with your board from your phone. In **Settings → Telegram**:
@@ -172,8 +176,9 @@ Chat with your board from your phone. In **Settings → Telegram**:
 
 Then ask in plain language ("what are my todo tasks?", "drag 890 to brainstorm", "show me running
 agents", "tell 890 to skip the docs") or use commands: `/todo /agents /board /move 890 plan /ticket 890
-/pause 890 /resume 890 /stop 890 /usage /new`. Plain-language messages are handled by Haiku, so each uses
-a little of your Claude access; commands use none. Stopping an agent and opening a PR always ask you to
+/pause 890 /resume 890 /stop 890 /usage /new`. Plain-language messages are handled by a small agent
+(Haiku 5.5, with Flowboard's actions as its only tools; no files or shell), so each uses a little of your
+Claude access and shows in the **Agents** bar while it answers; commands use none. Stopping an agent and opening a PR always ask you to
 confirm with buttons.
 
 Notifications (each can be turned off): a stage finished (with **▶ Move to next stage**), an agent asks

@@ -22,6 +22,7 @@ import { getUsageSummary, refreshPlanUsage } from './usage.ts';
 import { openPr, pauseStage, resetCard, resumeInterruptedRuns, resumeStage, steerStage, stopStage } from './runner.ts';
 import { checkPullRequests, cleanupNow, initCleanup } from './cleanup.ts';
 import { clearHistory, getHistory } from './telegram/history.ts';
+import { listChatRuns, stopChatRun } from './chat-runs.ts';
 import { connectTelegram, disconnectTelegram, initTelegram, repairTelegram, testTelegram } from './telegram/bot.ts';
 import { initPipeline, setCardYolo, settingsChanged, userMessage, userMove, userRun } from './pipeline.ts';
 
@@ -269,6 +270,12 @@ app.post('/api/telegram/connect', async (c) => {
 app.post('/api/telegram/disconnect', (c) => c.json(disconnectTelegram()));
 app.post('/api/telegram/repair', (c) => c.json(repairTelegram()));
 app.get('/api/telegram/history', (c) => c.json(getHistory(Number(c.req.query('limit') ?? 500))));
+// Telegram chat replies in progress (or just finished), for the Agents bar.
+app.get('/api/chat-runs', (c) => c.json(listChatRuns()));
+app.post('/api/chat-runs/:id/stop', (c) => {
+  stopChatRun(c.req.param('id'));
+  return c.json({ ok: true });
+});
 app.delete('/api/telegram/history', (c) => {
   clearHistory();
   return c.json({ ok: true });

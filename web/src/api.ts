@@ -1,5 +1,5 @@
 import type {
-  Card, Column, GhLoginState, HealthStatus, LogEvent, PublicSettings, RepoCandidates, StageEdit, StagesResponse, TelegramHistoryEntry, TelegramPublic, TicketDetail, UsageSummary, ServerEvent, SettingsPatch, SkillInfo, StageDef, StageId,
+  Card, ChatRun, Column, GhLoginState, HealthStatus, LogEvent, PublicSettings, RepoCandidates, StageEdit, StagesResponse, TelegramHistoryEntry, TelegramPublic, TicketDetail, UsageSummary, ServerEvent, SettingsPatch, SkillInfo, StageDef, StageId,
   StageOverride,
 } from '../../shared/types.ts';
 
@@ -56,6 +56,8 @@ export const api = {
   telegramDisconnect: () => req<TelegramPublic>('POST', '/api/telegram/disconnect'),
   telegramRepair: () => req<TelegramPublic>('POST', '/api/telegram/repair'),
   telegramHistory: () => req<TelegramHistoryEntry[]>('GET', '/api/telegram/history'),
+  chatRuns: () => req<ChatRun[]>('GET', '/api/chat-runs'),
+  stopChatRun: (id: string) => req('POST', `/api/chat-runs/${id}/stop`),
   clearTelegramHistory: () => req<{ ok: boolean }>('DELETE', '/api/telegram/history'),
   telegramTest: () => req<{ ok: boolean }>('POST', '/api/telegram/test').then(() => undefined),
   health: () => req<HealthStatus>('GET', '/api/health'),

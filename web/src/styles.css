@@ -517,6 +517,8 @@ body.resizing * { cursor: row-resize !important; }
 .agent-tile:hover { border-color: var(--border-strong); }
 .agent-tile.running { border-color: var(--run); }
 .agent-tile.paused { border-style: dashed; }
+/* Telegram chat replies stay a few seconds after they finish, dimmed. */
+.agent-tile.chat:is(.done, .failed, .cancelled) { opacity: 0.65; }
 .agent-top { display: flex; align-items: center; gap: 6px; }
 .agent-summary { font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .agent-last { font-size: 11px; color: var(--accent); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

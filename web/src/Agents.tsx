@@ -1,8 +1,9 @@
 // Bottom "Agents" bar: every running or paused agent, with a popup to message, pause, resume or stop it.
+// Telegram chat replies are agents too and show here while they answer.
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { Card, LogEvent, StageDef, StageId } from '../../shared/types.ts';
+import type { Card, ChatRun, LogEvent, StageDef, StageId } from '../../shared/types.ts';
 import { isActiveStatus, STAGE_IDS } from '../../shared/types.ts';
-import { api, subscribe } from './api.ts';
+import { api, onResync, subscribe } from './api.ts';
 import { duration, modelLabel, StatusPill, YoloBadge } from './ui.tsx';
 import { QuestionPanel } from './Question.tsx';
 
@@ -39,6 +40,36 @@ function activeAgents(cards: Card[]): AgentRef[] {
   return out.sort((a, b) => a.card.runs[a.stage]!.startedAt.localeCompare(b.card.runs[b.stage]!.startedAt));
 }
 
+/** Telegram chat replies in progress or just finished, kept live from the server. */
+function useChatRuns(): ChatRun[] {
+  const [runs, setRuns] = useState<Record<string, ChatRun>>({});
+  useEffect(() => {
+    const load = () =>
+      api.chatRuns().then((list) => setRuns(Object.fromEntries(list.map((r) => [r.id, r])))).catch(() => {});
+    void load();
+    const offResync = onResync(() => void load());
+    const off = subscribe((e) => {
+      if (e.type === 'chatRun') setRuns((m) => ({ ...m, [e.run.id]: e.run }));
+      if (e.type === 'chatRunRemoved') {
+        setRuns((m) => {
+          const next = { ...m };
+          delete next[e.id];
+          return next;
+        });
+      }
+    });
+    return () => {
+      off();
+      offResync();
+    };
+  }, []);
+  return useMemo(() => Object.values(runs), [runs]);
+}
+
+type DockItem =
+  | { kind: 'stage'; id: string; startedAt: string; card: Card; stage: StageId }
+  | { kind: 'chat'; id: string; startedAt: string; run: ChatRun };
+
 /** Re-renders every second so elapsed times tick. */
 function useTick(enabled: boolean) {
   const [, setN] = useState(0);
@@ -55,6 +86,36 @@ function summarize(ev?: LogEvent): string {
   return ev.kind === 'tool_result' ? `↳ ${first}` : first;
 }
 
+function LogLines({ log, empty }: { log: LogEvent[]; empty: string }) {
+  const end = useRef<HTMLDivElement>(null);
+  useEffect(() => end.current?.scrollIntoView({ block: 'nearest' }), [log]);
+  return (
+    <div className="log modal-log">
+      {log.map((ev, i) => (
+        <div key={i} className={`log-line k-${ev.kind} ${ev.isError ? 'is-error' : ''}`}>
+          <span className="log-time">
+            {new Date(ev.ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}
+          </span>
+          <span className="log-text">{ev.text}</span>
+        </div>
+      ))}
+      {log.length === 0 && <p className="muted small pad">{empty}</p>}
+      <div ref={end} />
+    </div>
+  );
+}
+
+/** Closes a popup on Escape. */
+function useEscape(onClose: () => void) {
+  const latest = useRef(onClose);
+  latest.current = onClose;
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && latest.current();
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
+}
+
 export function AgentsDock(props: {
   cards: Card[];
   stages: StageDef[];
@@ -63,12 +124,28 @@ export function AgentsDock(props: {
   notify: (m: string) => void;
 }) {
   const agents = useMemo(() => activeAgents(props.cards), [props.cards]);
+  const chatRuns = useChatRuns();
+  const items = useMemo<DockItem[]>(
+    () =>
+      [
+        ...agents.map(({ card, stage }): DockItem => ({ kind: 'stage', id: `${card.key}:${stage}`, startedAt: card.runs[stage]!.startedAt, card, stage })),
+        ...chatRuns.map((run): DockItem => ({ kind: 'chat', id: `chat:${run.id}`, startedAt: run.startedAt, run })),
+      ].sort((a, b) => a.startedAt.localeCompare(b.startedAt)),
+    [agents, chatRuns],
+  );
+  const working = agents.length + chatRuns.filter((r) => r.status === 'running').length;
+  const paused = agents.filter((a) => a.card.runs[a.stage]?.status === 'paused').length;
   const [lastLine, setLastLine] = useState<Record<string, LogEvent>>({});
   const [openId, setOpenId] = useState<string | null>(null);
+  const [openChatId, setOpenChatId] = useState<string | null>(null);
+  // A finished chat reply leaves the bar after a few seconds; keep its popup open with the last copy.
+  const lastOpenChat = useRef<ChatRun | null>(null);
+  const openChat = openChatId ? (chatRuns.find((r) => r.id === openChatId) ?? lastOpenChat.current) : null;
+  lastOpenChat.current = openChat;
   const [collapsed, setCollapsed] = useState(() => readPref('flowboard.dockCollapsed') === '1');
   const [height, setHeight] = useState(() => clampHeight(Number(readPref('flowboard.dockHeight')) || DEFAULT_HEIGHT));
   const drag = useRef<{ startY: number; startH: number } | null>(null);
-  useTick(agents.length > 0);
+  useTick(items.length > 0);
 
   useEffect(() => writePref('flowboard.dockHeight', String(Math.round(height))), [height]);
   useEffect(() => writePref('flowboard.dockCollapsed', collapsed ? '1' : '0'), [collapsed]);
@@ -161,24 +238,42 @@ export function AgentsDock(props: {
       >
         <button className="dock-head" onClick={() => setCollapsed(!collapsed)} aria-expanded={!collapsed}>
           <span className="dock-title">
-            {agents.some((a) => a.card.runs[a.stage]?.status === 'running') && <span className="pulse" />}
+            {working > paused && <span className="pulse" />}
             Agents
-            <span className="count">{agents.length}</span>
+            <span className="count">{working}</span>
           </span>
-          <span className="muted small">
-            {agents.length === 0 ? 'No agents running' : `${agents.filter((a) => a.card.runs[a.stage]?.status === 'paused').length} paused`}
-          </span>
+          <span className="muted small">{working === 0 ? 'No agents running' : `${paused} paused`}</span>
           <span className="spacer" />
           <span className="muted small">{collapsed ? '▴ Show' : '▾ Hide'}</span>
         </button>
-        {!collapsed && agents.length === 0 && (
-          <div className="dock-empty muted small">Drag a ticket into a stage to start an agent. It shows up here while it works.</div>
+        {!collapsed && items.length === 0 && (
+          <div className="dock-empty muted small">
+            Drag a ticket into a stage to start an agent. It shows up here while it works, and so do replies to your Telegram messages.
+          </div>
         )}
-        {!collapsed && agents.length > 0 && (
+        {!collapsed && items.length > 0 && (
           <div className="dock-list">
-            {agents.map(({ card, stage }) => {
+            {items.map((item) => {
+              if (item.kind === 'chat') {
+                const { run } = item;
+                const last = [...run.log].reverse().find((e) => e.kind !== 'tool_result' && e.kind !== 'user');
+                return (
+                  <button key={item.id} className={`agent-tile chat ${run.status}`} onClick={() => setOpenChatId(run.id)}>
+                    <div className="agent-top">
+                      <span className="key">Telegram</span>
+                      <span className="chip">Chat reply</span>
+                      <StatusPill status={run.status} />
+                      <span className="spacer" />
+                      <span className="muted small mono">{duration(run.startedAt, run.endedAt)}</span>
+                    </div>
+                    <div className="agent-summary">“{run.prompt}”</div>
+                    <div className="agent-last mono">{last ? summarize(last) : 'Thinking…'}</div>
+                    <div className="muted small">{modelLabel(run.model)} · {run.effort}</div>
+                  </button>
+                );
+              }
+              const { card, stage, id } = item;
               const run = card.runs[stage]!;
-              const id = `${card.key}:${stage}`;
               return (
                 <button key={id} className={`agent-tile ${run.status} ${run.question ? 'asking' : ''}`} onClick={() => setOpenId(id)}>
                   <div className="agent-top">
@@ -214,7 +309,65 @@ export function AgentsDock(props: {
           notify={props.notify}
         />
       )}
+      {openChat && <ChatAgentModal run={openChat} onClose={() => setOpenChatId(null)} notify={props.notify} />}
     </>
+  );
+}
+
+function ChatAgentModal(props: { run: ChatRun; onClose: () => void; notify: (m: string) => void }) {
+  const { run } = props;
+  const active = run.status === 'running';
+  const [busy, setBusy] = useState(false);
+  useTick(active);
+  useEscape(props.onClose);
+
+  const stop = async () => {
+    setBusy(true);
+    try {
+      await api.stopChatRun(run.id);
+    } catch (err) {
+      props.notify((err as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="modal-backdrop" onClick={props.onClose}>
+      <div className="modal" role="dialog" aria-label="Telegram chat reply agent" onClick={(e) => e.stopPropagation()}>
+        <header className="modal-head">
+          <div className="row">
+            <span className="key">Telegram</span>
+            <span className="chip">Chat reply</span>
+            <StatusPill status={run.status} />
+            <span className="spacer" />
+            <button className="btn ghost sm" onClick={props.onClose} aria-label="Close">✕</button>
+          </div>
+          <h2>“{run.prompt}”</h2>
+          <span className="muted small">
+            {modelLabel(run.model)} · {run.effort} · {duration(run.startedAt, run.endedAt)} · can use Flowboard’s actions only (no files or shell)
+          </span>
+        </header>
+
+        <LogLines log={run.log} empty="Waiting for the agent…" />
+
+        <footer className="modal-foot row">
+          <span className="muted small">
+            {active
+              ? 'Answering your Telegram message. To continue the conversation, reply in Telegram.'
+              : run.status === 'done'
+                ? 'Finished. The reply is in your Telegram chat.'
+                : `This agent has finished (${run.status === 'cancelled' ? 'stopped' : run.status}).`}
+          </span>
+          <span className="spacer" />
+          {active ? (
+            <button className="btn danger" disabled={busy} onClick={stop}>■ Stop</button>
+          ) : (
+            <button className="btn" onClick={props.onClose}>Close</button>
+          )}
+        </footer>
+      </div>
+    </div>
   );
 }
 
@@ -232,9 +385,9 @@ function AgentModal(props: {
   const [log, setLog] = useState<LogEvent[]>([]);
   const [text, setText] = useState('');
   const [busy, setBusy] = useState(false);
-  const logEnd = useRef<HTMLDivElement>(null);
   const input = useRef<HTMLTextAreaElement>(null);
   useTick(active);
+  useEscape(props.onClose);
 
   useEffect(() => {
     api.stage(card.key, stage).then((d) => setLog(d.log)).catch(() => {});
@@ -243,13 +396,7 @@ function AgentModal(props: {
     });
   }, [card.key, stage]);
 
-  useEffect(() => logEnd.current?.scrollIntoView({ block: 'nearest' }), [log]);
   useEffect(() => input.current?.focus(), []);
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && props.onClose();
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [props]);
 
   const act = async (fn: () => Promise<unknown>) => {
     setBusy(true);
@@ -289,18 +436,7 @@ function AgentModal(props: {
           )}
         </header>
 
-        <div className="log modal-log">
-          {log.map((ev, i) => (
-            <div key={i} className={`log-line k-${ev.kind} ${ev.isError ? 'is-error' : ''}`}>
-              <span className="log-time">
-                {new Date(ev.ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}
-              </span>
-              <span className="log-text">{ev.text}</span>
-            </div>
-          ))}
-          {log.length === 0 && <p className="muted small pad">Waiting for the agent…</p>}
-          <div ref={logEnd} />
-        </div>
+        <LogLines log={log} empty="Waiting for the agent…" />
 
         {run?.question && (
           <div className="modal-question">
