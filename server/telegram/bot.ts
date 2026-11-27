@@ -327,6 +327,26 @@ async function sendAgents() {
 
 // ---------- confirmations & buttons ----------
 
+/**
+ * What can happen next after a stage, from the card's state right now: move on (and open the PR after
+ * Review) once it's done, or re-run it if it failed. Nothing while one of the ticket's agents is running
+ * or after the card has moved past this stage, so buttons on older messages don't offer stale steps.
+ */
+function nextStepButtons(key: string, stage: StageId): Keyboard {
+  const card = getCard(key);
+  const run = card?.runs[stage];
+  if (!card || !run || isRunning(key)) return [];
+  if (run.status === 'failed' || run.status === 'cancelled') {
+    return [[{ text: `▶ Re-run ${A.columnTitle(stage)}`, callback_data: `rr|${key}|${stage}` }]];
+  }
+  if (run.status !== 'done' || card.column !== stage) return [];
+  const rows: Keyboard = [];
+  const nextCol = A.nextColumn(stage);
+  if (nextCol && A.isStage(nextCol)) rows.push([{ text: `▶ Move to ${A.columnTitle(nextCol)}`, callback_data: `mv|${key}|${nextCol}` }]);
+  if (stage === 'review' && !card.prUrl) rows.push([{ text: '🚀 Push & open draft PR', callback_data: `pr|${key}` }]);
+  return rows;
+}
+
 async function askConfirm(question: string, run: () => Promise<string> | string) {
   const id = crypto.randomBytes(4).toString('hex');
   pending.set(id, { run, expires: Date.now() + 10 * 60_000 });
@@ -366,9 +386,12 @@ async function onCallback(q: TgCallbackQuery) {
         await api.finishButtons(chatId, msgId);
         userRun(a, b as StageId);
         return done(`▶ Re-running ${A.columnTitle(b as StageId)} for ${a}.`);
-      case 'out':
+      case 'out': {
+        // The output is long: repeat the next-step buttons under it so there's no scrolling back up.
         await api.answerCallback(q.id);
-        return send(A.stageOutput(a, b), { thread: { key: a, stage: b as StageId } });
+        const keyboard = nextStepButtons(a, b as StageId);
+        return send(A.stageOutput(a, b), { thread: { key: a, stage: b as StageId }, keyboard: keyboard.length ? keyboard : undefined });
+      }
       case 'qa': {
         // qa|KEY|questionId|questionIndex|optionIndex
         const [, key, qid, qi, oi] = (q.data ?? '').split('|');
@@ -458,16 +481,8 @@ async function onStageFinished(ev: StageFinished) {
     : '';
   const body = t.includeDetails ? `\n\n${h(snippet(readOutput(ev.key, ev.stage)))}` : '';
   const cost = run?.costUsd !== undefined ? ` · ~$${run.costUsd.toFixed(2)}` : '';
-  let next = '';
-  const keyboard: Keyboard = [];
-  if (yolo && card.pipeline!.state === 'running' && isRunning(ev.key)) {
-    next = `\n\n⚡ YOLO continues: ${A.columnTitle(card.column)} started.`;
-  } else {
-    const nextCol = A.nextColumn(ev.stage);
-    if (nextCol && A.isStage(nextCol)) keyboard.push([{ text: `▶ Move to ${A.columnTitle(nextCol)}`, callback_data: `mv|${ev.key}|${nextCol}` }]);
-    if (ev.stage === 'review' && !card.prUrl) keyboard.push([{ text: '🚀 Push & open draft PR', callback_data: `pr|${ev.key}` }]);
-  }
-  keyboard.push([{ text: '📄 Full output', callback_data: `out|${ev.key}|${ev.stage}` }]);
+  const next = yolo && card.pipeline!.state === 'running' && isRunning(ev.key) ? `\n\n⚡ YOLO continues: ${A.columnTitle(card.column)} started.` : '';
+  const keyboard: Keyboard = [...nextStepButtons(ev.key, ev.stage), [{ text: '📄 Full output', callback_data: `out|${ev.key}|${ev.stage}` }]];
   return send(`✅ ${head} done (${h(A.modelName(run?.model ?? ''))}${cost})\n${summary}${verdict}${body}${next}`, { html: true, thread, keyboard });
 }
 
