@@ -134,7 +134,9 @@ plugins (listed as `plugin:skill`, e.g. `my-plugin:brainstorm`). You can also ty
 When an agent needs a decision it can't safely assume, it asks (Claude Code's AskUserQuestion tool,
 which skills also use) and **waits**. The card and the Agents bar show **❓ Waiting for you**; answer
 with an option, your own words, or **🤷 Let the agent decide**, from the card drawer, the agent popup
-or Telegram. Messaging a waiting agent also counts as the answer. Turn it off in the **Stages** tab;
+or Telegram. Messaging a waiting agent also counts as the answer. In Telegram, **tap a button** to
+answer; to answer in your own words, *reply* to the question message (a separate message goes to the
+chat assistant, not the agent). Turn it off in the **Stages** tab;
 agents then make an assumption and list their questions at the end of the stage.
 
 ### ⚡ YOLO mode
@@ -189,7 +191,11 @@ The round Telegram button in the bottom-right corner of the dashboard opens the 
 Telegram doesn't let bots read past messages, so Flowboard records the conversation itself from the
 moment you connect (last 2,000 messages in `.flowboard/telegram-history.jsonl`).
 
-The bot only works while Flowboard is running. Messages pass through Telegram's servers; turn off
+The bot only works while Flowboard is running **and the computer is awake**: a sleeping Mac can't receive
+messages, so taps show "loading" and nothing happens. On a Mac, turn on **Settings → Sleep → Keep this
+Mac awake while Flowboard runs** (the screen still turns off and locks; closing the lid still sleeps).
+
+Messages pass through Telegram's servers; turn off
 **Include output snippets** to send only ticket keys, titles and statuses.
 
 ### Usage
@@ -279,6 +285,7 @@ npm scripts:
 | **`web/dist not found`** | Run `npm run build` before `npm start` |
 | **npm warns about install scripts** | Safe to ignore; Flowboard doesn't need them |
 | **Telegram bot doesn't answer** | Flowboard must be running; check **Settings → Telegram** shows your chat as paired |
+| **Telegram buttons show "loading" and nothing happens, or replies come minutes late** | The computer went to sleep. Turn on **Settings → Sleep → Keep this Mac awake**, and keep the lid open |
 
 ## Updating and uninstalling
 

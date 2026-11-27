@@ -486,7 +486,9 @@ async function onNoticeMessage(n: Notice) {
       await send(
         `❓ <b>${h(n.key)}</b> · ${A.columnTitle(n.stage)} is asking${counter}\n${summary}\n\n` +
           `${item.header ? `<b>${h(item.header)}</b>: ` : ''}${h(item.question)}\n\n${options}\n\n` +
-          `<i>Tap an answer${item.multiSelect ? ' (or reply with several)' : ''}, or reply with your own. The agent is waiting.</i>`,
+          `👇 <b>Tap a button to answer.</b> The agent is waiting.\n` +
+          `<i>${item.multiSelect ? 'To pick several, reply to this message with them. ' : ''}` +
+          `A separate typed message won't reach the agent; for your own answer, reply to this message (swipe left on it).</i>`,
         { html: true, keyboard, thread: { key: n.key, stage: n.stage, question: { id: pq.id, index: i } } },
       );
     }

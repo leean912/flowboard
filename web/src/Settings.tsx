@@ -153,6 +153,38 @@ export function Settings(props: { onSaved: () => void; notify: (m: string) => vo
       </section>
 
       <section className="panel">
+        <h2>Sleep</h2>
+        {s.keepAwake.supported ? (
+          <>
+            <Toggle
+              checked={s.keepAwake.on}
+              label="Keep this Mac awake while Flowboard runs"
+              title="Uses macOS's built-in caffeinate. The screen still turns off and locks."
+              onChange={async (v) => {
+                setS({ ...s, keepAwake: { ...s.keepAwake, on: v } });
+                try {
+                  setS(await api.saveSettings({ keepAwake: v }));
+                } catch (err) {
+                  props.notify((err as Error).message);
+                }
+              }}
+            />
+            <span className="hint-text small">
+              {s.keepAwake.on && !s.keepAwake.active && <strong>Couldn’t keep the Mac awake (see the server log). </strong>}
+              Stops the Mac from going to sleep on its own, so the Telegram bot answers and agents keep working while you’re
+              away. The screen still turns off and locks as usual. Closing the lid still puts it to sleep, and it uses a little
+              more power, so it’s best when plugged in. Ends when Flowboard stops.
+            </span>
+          </>
+        ) : (
+          <span className="hint-text small">
+            Keeping the computer awake is only available on macOS. On other systems, change the sleep settings so the
+            computer stays on while you use the Telegram bot.
+          </span>
+        )}
+      </section>
+
+      <section className="panel">
         <h2>Repositories</h2>
         <p className="muted small">
           Map each Jira project key to a local git checkout. Brainstorm and Plan read it; Build and Review work in a separate

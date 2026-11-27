@@ -257,6 +257,8 @@ export interface PublicSettings {
   autoCleanup: boolean;
   /** Agents may ask questions mid-run and wait for the answer. */
   askQuestions: boolean;
+  /** Keep the computer from sleeping on its own while Flowboard runs (the screen may still turn off). */
+  keepAwake: { on: boolean; supported: boolean; active: boolean };
   yolo: YoloSettings;
   telegram: TelegramPublic;
 }
@@ -270,6 +272,7 @@ export interface SettingsPatch {
   branchPrefix?: string;
   autoCleanup?: boolean;
   askQuestions?: boolean;
+  keepAwake?: boolean;
   yolo?: Partial<YoloSettings>;
   telegram?: { notify?: Partial<TelegramNotify>; includeDetails?: boolean };
 }

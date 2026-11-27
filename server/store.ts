@@ -11,6 +11,7 @@ import type {
   Card, ImageMode, LogEvent, PublicSettings, TelegramNotify, TelegramPublic, ServerEvent, SettingsPatch, StageDef, StageEdit, StageId, Ticket, YoloSettings,
 } from '../shared/types.ts';
 import { STAGE_IDS } from '../shared/types.ts';
+import { isKeepingAwake, keepAwakeSupported } from './keep-awake.ts';
 
 export const ROOT = path.resolve(import.meta.dirname, '..');
 
@@ -58,6 +59,8 @@ export interface Settings {
   branchPrefix: string;
   autoCleanup: boolean;
   askQuestions: boolean;
+  /** Keep the Mac from sleeping on its own while Flowboard runs. */
+  keepAwake: boolean;
   yolo: YoloSettings;
   telegram: TelegramSettings;
 }
@@ -100,6 +103,7 @@ export function getSettings(): Settings {
     branchPrefix: s.branchPrefix ?? '',
     autoCleanup: s.autoCleanup ?? true,
     askQuestions: s.askQuestions ?? true,
+    keepAwake: s.keepAwake ?? false,
     telegram: { ...DEFAULT_TELEGRAM, ...s.telegram, notify: { ...DEFAULT_TELEGRAM.notify, ...s.telegram?.notify } },
     yolo: { ...DEFAULT_YOLO, ...s.yolo },
   };
@@ -115,6 +119,7 @@ export function getPublicSettings(): PublicSettings {
     branchPrefix: s.branchPrefix,
     autoCleanup: s.autoCleanup,
     askQuestions: s.askQuestions,
+    keepAwake: { on: s.keepAwake, supported: keepAwakeSupported, active: isKeepingAwake() },
     yolo: s.yolo,
     telegram: telegramPublic(s.telegram),
   };
@@ -168,6 +173,7 @@ export function updateSettings(patch: SettingsPatch) {
   if (patch.branchPrefix !== undefined) next.branchPrefix = patch.branchPrefix.trim();
   if (patch.autoCleanup !== undefined) next.autoCleanup = !!patch.autoCleanup;
   if (patch.askQuestions !== undefined) next.askQuestions = !!patch.askQuestions;
+  if (patch.keepAwake !== undefined) next.keepAwake = !!patch.keepAwake;
   if (patch.telegram) {
     const cur = { ...DEFAULT_TELEGRAM, ...current.telegram };
     next.telegram = {

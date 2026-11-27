@@ -23,6 +23,7 @@ import { openPr, pauseStage, resetCard, resumeInterruptedRuns, resumeStage, stee
 import { checkPullRequests, cleanupNow, initCleanup } from './cleanup.ts';
 import { clearHistory, getHistory } from './telegram/history.ts';
 import { listChatRuns, stopChatRun } from './chat-runs.ts';
+import { setKeepAwake } from './keep-awake.ts';
 import { connectTelegram, disconnectTelegram, initTelegram, repairTelegram, testTelegram } from './telegram/bot.ts';
 import { initPipeline, setCardYolo, settingsChanged, userMessage, userMove, userRun } from './pipeline.ts';
 
@@ -224,6 +225,7 @@ app.put('/api/settings', async (c) => {
   }
   updateSettings(patch);
   if (patch.yolo) settingsChanged();
+  if (patch.keepAwake !== undefined) setKeepAwake(getSettings().keepAwake);
   return c.json(getPublicSettings());
 });
 
@@ -337,6 +339,7 @@ if (PRODUCTION) {
 initPipeline();
 initCleanup();
 initTelegram();
+setKeepAwake(getSettings().keepAwake);
 // Give a quick burst of restarts (e.g. saving several files under `npm run dev`) a moment to settle.
 setTimeout(() => resumeInterruptedRuns(interruptedAtStartup.splice(0)), 3000);
 
