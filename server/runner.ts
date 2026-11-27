@@ -380,12 +380,20 @@ export function startStage(key: string, stage: StageId, followUp?: string, opts:
     throw new Error('Run the Build stage first: Review works on the branch Build creates.');
   }
 
+  const startingOver = !followUp && !opts.continueRun;
+  // Starting work again after the ticket's PR was merged or closed (e.g. the Jira ticket was reopened):
+  // forget that PR so "Push & open draft PR" is offered again after Review. Open PRs are kept.
+  const oldPr = startingOver && card.prUrl && (card.prState === 'MERGED' || card.prState === 'CLOSED')
+    ? { url: card.prUrl, state: card.prState }
+    : undefined;
+
   const abort = new AbortController();
   const input = new InputChannel();
   const run: ActiveRun = { stage, abort, input, paused: false };
   active.set(key, run);
   updateCard(key, (c) => {
-    if (!followUp && !opts.continueRun) c.column = stage; // a follow-up refines output without moving the card
+    if (startingOver) c.column = stage; // a follow-up refines output without moving the card
+    if (oldPr) Object.assign(c, { prUrl: undefined, prState: undefined, mergedAt: undefined, cleanedUpAt: undefined, cleanupNote: undefined });
     c.runs[stage] = {
       stage, status: 'running', model, effort, skills,
       sessionId: followUp ? prev!.sessionId : undefined,
@@ -394,11 +402,14 @@ export function startStage(key: string, stage: StageId, followUp?: string, opts:
       resumes: opts.countResume ? (prev?.resumes ?? 0) + 1 : opts.continueRun ? prev?.resumes : undefined,
     };
   });
-  if (!followUp && !opts.continueRun) resetLog(key, stage);
+  if (startingOver) resetLog(key, stage);
   const log = (kind: LogEvent['kind'], text: string, isError = false) =>
     appendLog(key, stage, { ts: new Date().toISOString(), kind, text, isError });
   if (opts.systemLog) log('system', opts.systemLog);
   else if (followUp) log('user', followUp);
+  if (oldPr) {
+    log('system', `The earlier PR was ${oldPr.state.toLowerCase()}, so it's no longer linked; you can open a new PR after Review. Earlier PR: ${oldPr.url}`);
+  }
 
   let finished: StageFinished | undefined;
   void (async () => {

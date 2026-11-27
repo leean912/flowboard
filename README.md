@@ -110,6 +110,10 @@ If a stage fails, the card drawer shows why. See [Troubleshooting](#troubleshoot
   and local branch and moves the card to **Done**, unless that could lose work (uncommitted changes, or
   commits that aren't in the PR). It never deletes anything on GitHub. Turn it off in
   **Settings → Repositories**, or use **🧹 Clean up** on the card.
+- **Reopened tickets.** Drag the card from **Done** back into a stage (or re-run one). If its PR was
+  merged or closed, the card lets go of that PR (the stage log keeps the link), Build starts a fresh
+  worktree from the latest base branch, and you can open a new PR after Review. Start from Brainstorm
+  or Plan so the agents work on why it was reopened rather than the old plan.
 
 Agents run through the [Claude Agent SDK](https://code.claude.com/docs/en/agent-sdk) (Claude Code as a
 library), so your Claude Code setup applies: `CLAUDE.md` files, skills in `~/.claude/skills` and the
