@@ -114,7 +114,7 @@ export function App() {
         <Toggle
           checked={yoloDefault}
           label="⚡ YOLO"
-          title="When on, tickets you drag into a stage run through Plan, Build and Review automatically. Each card can override this."
+          title="When on, tickets you drag into a stage run through Plan, Build, Review and Testing automatically. Each card can override this."
           onChange={async (on) => {
             setYoloDefault(on);
             try {

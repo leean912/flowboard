@@ -39,7 +39,7 @@ const safe = (fn: () => Promise<string> | string) => async () => {
 };
 
 const columnEnum = z.enum(COLUMNS);
-const columnDesc = 'one of: todo, brainstorm, plan, build, review, done';
+const columnDesc = 'one of: todo, brainstorm, plan, build, review, testing, done';
 const ticketDesc = 'Ticket key like "PROJ-890", just the number "890", or words from its title';
 
 function buildTools(ctx: ChatContext) {
@@ -68,14 +68,14 @@ function buildTools(ctx: ChatContext) {
         await ctx.confirm(`Stop the agent working on ${card.key}?`, () => A.stopAgent(card.key));
         return `Asked the user to confirm stopping ${card.key} with buttons. Nothing has happened yet.`;
       })()),
-    tool('open_pull_request', 'Ask the user to confirm pushing the branch and opening a draft PR (after Review). Nothing happens until they press ✅.',
+    tool('open_pull_request', 'Ask the user to confirm pushing the branch and opening a draft PR (after Review or Testing). Nothing happens until they press ✅.',
       { ticket: z.string().describe(ticketDesc) },
       async ({ ticket }) => safe(async () => {
         const card = A.resolveTicket(ticket);
         await ctx.confirm(`Push ${card.branch ?? 'the branch'} and open a draft PR for ${card.key}?`, () => A.openPullRequest(card.key));
         return `Asked the user to confirm opening the PR for ${card.key} with buttons. Nothing has happened yet.`;
       })()),
-    tool('stage_output', "Read a ticket's stage output (brainstorm, plan, build report, PR description). Latest stage if none given.",
+    tool('stage_output', "Read a ticket's stage output (brainstorm, plan, build report, PR description, test report). Latest stage if none given.",
       { ticket: z.string().describe(ticketDesc), stage: columnEnum.optional() },
       async ({ ticket, stage }) => safe(() => A.stageOutput(ticket, stage, 6000))()),
     tool('usage', 'Claude plan usage limits and Flowboard spend.', {},
@@ -86,7 +86,7 @@ function buildTools(ctx: ChatContext) {
 function systemPrompt(): string {
   return [
     "You are Flowboard's assistant in Telegram. Flowboard is the user's local board that runs Claude agents on their Jira tickets",
-    'through the stages To Do → Brainstorm → Plan → Build → Review → Done.',
+    'through the stages To Do → Brainstorm → Plan → Build → Review → Testing → Done.',
     `Stages and their default models: ${A.stageNames()}. Jira project keys: ${A.projectKeys().join(', ') || 'unknown'}.`,
     'Use the tools to answer and to act. Do what the user asks directly; don\'t ask for confirmation yourself: the tools that need it',
     '(stop_agent, open_pull_request) send the user buttons. A bare number like "890" means the ticket with that number.',

@@ -91,6 +91,17 @@ export async function commitAll(cwd: string, message: string): Promise<boolean> 
   return true;
 }
 
+/** Files with uncommitted changes: changed, staged, deleted or new (not counting .gitignore'd ones). Empty if git fails. */
+export async function uncommittedFiles(cwd: string): Promise<string[]> {
+  try {
+    const changed = await sh('git', ['diff', '--name-only', 'HEAD'], cwd);
+    const added = await sh('git', ['ls-files', '--others', '--exclude-standard'], cwd);
+    return [...new Set(`${changed}\n${added}`.split('\n').filter(Boolean))];
+  } catch {
+    return [];
+  }
+}
+
 export async function commitsAhead(cwd: string, base: string): Promise<number> {
   return Number(await sh('git', ['rev-list', '--count', `${base}..HEAD`], cwd));
 }

@@ -3,10 +3,10 @@ import { api } from './api.ts';
 import { EffortSelect, ModelSelect, SkillPicker } from './fields.tsx';
 import type { Card, Column, StageDef, StageId } from '../../shared/types.ts';
 import { COLUMNS, isActiveStatus, STAGE_IDS } from '../../shared/types.ts';
-import { COST_HINT, modelLabel, PrChip, StatusPill, totalCost, VerdictChip, YoloBadge, yoloOn } from './ui.tsx';
+import { accessLabel, COST_HINT, modelLabel, PrChip, StatusPill, totalCost, VerdictChip, YoloBadge, yoloOn } from './ui.tsx';
 
 const TITLES: Record<Column, string> = {
-  todo: 'To Do', brainstorm: 'Brainstorm', plan: 'Plan', build: 'Build', review: 'Review', done: 'Done',
+  todo: 'To Do', brainstorm: 'Brainstorm', plan: 'Plan', build: 'Build', review: 'Review', testing: 'Testing', done: 'Done',
 };
 
 function isStage(c: Column): c is StageId {
@@ -17,7 +17,7 @@ function canDrop(card: Card, to: Column): boolean {
   const run = isStage(card.column) ? card.runs[card.column] : undefined;
   if (isActiveStatus(run?.status)) return false;
   if (to === card.column) return false;
-  if (to === 'review' && !card.worktreePath) return false;
+  if ((to === 'review' || to === 'testing') && !card.worktreePath) return false;
   return true;
 }
 
@@ -137,7 +137,9 @@ function CardTile(props: { card: Card; yoloDefault: boolean; onOpen: () => void;
         </div>
       )}
       {card.pipeline && ['stopped', 'queued'].includes(card.pipeline.state) && yoloOn(card, props.yoloDefault) ? (
-        <div className={`hint ${card.pipeline.state === 'stopped' ? 'warn' : ''}`}>{card.pipeline.reason}</div>
+        <div className={`hint ${card.pipeline.state === 'stopped' ? 'warn' : ''}`} title={card.pipeline.reason}>{card.pipeline.reason}</div>
+      ) : run?.status === 'done' && run.verdict?.code === 'FAILED' ? (
+        <div className="hint warn" title={run.verdict.detail}>Tests failed{run.verdict.detail ? `: ${run.verdict.detail}` : ''}</div>
       ) : (
         run?.status === 'done' &&
         next &&
@@ -194,7 +196,7 @@ function StageModelControl(props: { stage: StageDef; notify: (m: string) => void
               emptyText="No skills. Add any this stage should use."
             />
           </div>
-          <span className="muted small">{stage.tools === 'edit' ? 'Can edit code in the ticket worktree' : 'Read-only'}</span>
+          <span className="muted small">{stage.tools === 'edit' ? `In the ticket worktree: ${accessLabel(stage)}` : 'Read-only'}</span>
           <button
             className="btn ghost sm"
             onClick={() => {

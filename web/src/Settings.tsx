@@ -187,8 +187,8 @@ export function Settings(props: { onSaved: () => void; notify: (m: string) => vo
       <section className="panel">
         <h2>Repositories</h2>
         <p className="muted small">
-          Map each Jira project key to a local git checkout. Brainstorm and Plan read it; Build and Review work in a separate
-          git worktree per ticket, so your checkout is never touched.
+          Map each Jira project key to a local git checkout. Brainstorm and Plan read it; Build, Review and Testing work in a
+          separate git worktree per ticket, so your checkout is never touched.
         </p>
         <div className="repo-rows">
           <div className="repo-row repo-head muted small">

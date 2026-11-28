@@ -3,8 +3,8 @@
 **Jira tickets → pull requests, with Claude agents, on your own machine.**
 
 Flowboard is a local board for your Jira tickets. Drag a card through **Brainstorm → Plan → Build →
-Review** and a Claude agent does each stage: it reads the ticket and your code, writes a plan,
-implements it in a separate git worktree, reviews it, and prepares a draft pull request. You choose
+Review → Testing** and a Claude agent does each stage: it reads the ticket and your code, writes a plan,
+implements it in a separate git worktree, reviews it, tests it, and prepares a draft pull request. You choose
 the model, effort and Claude Code skills per stage, read and edit every stage's output before moving
 on, and stay in control of anything that leaves your machine.
 
@@ -75,8 +75,9 @@ Open the **Settings** tab. The **Connections** panel at the top turns green as e
 4. Read the output. Edit it, or type a follow-up ("make it shorter"), then drag the card to **Plan**.
 5. Drag to **Build**. The agent works in `.flowboard/worktrees/<KEY>` on its own branch; your checkout
    is never touched.
-6. Drag to **Review**, read the PR description, then click **Push & open draft PR**. This is the only
-   step that sends anything to GitHub.
+6. Drag to **Review** and read the PR description.
+7. Drag to **Testing**. When the tests pass, click **Push & open draft PR**. This is the only step that
+   sends anything to GitHub. (You can also open the PR straight from Review.)
 
 If a stage fails, the card drawer shows why. See [Troubleshooting](#troubleshooting).
 
@@ -90,6 +91,7 @@ If a stage fails, the card drawer shows why. See [Troubleshooting](#troubleshoot
 | Plan | Sonnet 5.5 | No: read-only | Step-by-step implementation plan |
 | Build | Sonnet 5.5 | Yes: in a git worktree | Commits on the ticket branch + build report |
 | Review | Sonnet 5.5 | Yes: small fixes | PR title + description |
+| Testing | Sonnet 5.5 | No: tests the running app, can't commit | Test report: passed or failed |
 
 - **Dragging a card into a stage starts it.** The card shows live status; click it for details.
 - **Each stage gets the whole ticket**, fetched fresh from Jira (description, comments, custom fields
@@ -97,7 +99,7 @@ If a stage fails, the card drawer shows why. See [Troubleshooting](#troubleshoot
   an output in the card drawer and the next stage reads your version.
 - **Ticket tab.** The card drawer shows everything from Jira, including attached images inline.
 - **Ticket images** (mockups, screenshots) reach the agents too: Brainstorm and Plan see them in their
-  first message; Build and Review get them as files to open when needed. Change this per stage in the
+  first message; Build, Review and Testing get them as files to open when needed. Change this per stage in the
   **Stages** tab. Up to 8 PNG, JPEG, GIF or WebP images under ~3.7 MB are shown directly.
 - **Follow-ups.** When a stage finishes, ask for changes from the drawer; the agent continues the same
   session and replaces the output.
@@ -105,6 +107,18 @@ If a stage fails, the card drawer shows why. See [Troubleshooting](#troubleshoot
   `origin`) in a worktree. Anything left uncommitted is committed at the end.
 - **Review** diffs the branch against the base, fixes small issues and writes the PR description.
   **Push & open draft PR** pushes the branch and runs `gh pr create --draft`.
+- **Testing** is a QA pass on the running app, not unit tests (Build runs those). The agent follows
+  your testing skills and instructions, for example a skill that drives **Maestro** on an emulator or a
+  real device, or **Playwright** in a browser, and tests each acceptance criterion the way a user would.
+  Pick the skill for the Testing column (its header, or the **Stages** tab); add test steps for one
+  ticket under the card's **Extra instructions**. With no skill, it works out how to run the app and
+  uses what's on your machine.
+  - It doesn't fix anything: committing is blocked. The flows, scripts, screenshots and recordings it
+    makes go in `.flowboard/runs/<KEY>/testing-files/`, outside your repo, so they stay out of the PR.
+  - The card shows **✓ Tests passed** or **✕ Tests failed** with the reason; the test report lists each
+    test case. When tests fail, nothing else happens: fix it with a Build follow-up, then re-run Testing.
+  - If it can't test at all (no emulator running, a login it doesn't have), it says what's missing
+    instead of failing.
 - **Reset card** removes the worktree and stage outputs (the git branch is kept).
 - **After the PR is merged** (checked every 5 minutes and on Refresh), Flowboard removes the worktree
   and local branch and moves the card to **Done**, unless that could lose work (uncommitted changes, or
@@ -112,7 +126,7 @@ If a stage fails, the card drawer shows why. See [Troubleshooting](#troubleshoot
   **Settings → Repositories**, or use **🧹 Clean up** on the card.
 - **Reopened tickets.** Drag the card from **Done** back into a stage (or re-run one). If its PR was
   merged or closed, the card lets go of that PR (the stage log keeps the link), Build starts a fresh
-  worktree from the latest base branch, and you can open a new PR after Review. Start from Brainstorm
+  worktree from the latest base branch, and you can open a new PR after Review or Testing. Start from Brainstorm
   or Plan so the agents work on why it was reopened rather than the old plan.
 
 Agents run through the [Claude Agent SDK](https://code.claude.com/docs/en/agent-sdk) (Claude Code as a
@@ -146,14 +160,15 @@ agents then make an assumption and list their questions at the end of the stage.
 ### ⚡ YOLO mode
 
 Turn on **⚡ YOLO** in the top bar (default for all tickets) or per card in its drawer. A YOLO ticket you
-drag into a stage runs **Brainstorm → Plan → Build → Review** on its own. Each stage ends with a status
-line (`READY`, `NEEDS_INPUT`, `TESTS_FAILING`, `APPROVED`, `CHANGES_REQUESTED`) and the pipeline reacts
-to it. It stops for you when:
+drag into a stage runs **Brainstorm → Plan → Build → Review → Testing** on its own. Each stage ends with
+a status line (`READY`, `NEEDS_INPUT`, `TESTS_FAILING`, `APPROVED`, `CHANGES_REQUESTED`, `PASSED`,
+`FAILED`) and the pipeline reacts to it. It stops for you when:
 
 - a stage fails, or you stop it
 - an agent needs your input (answer with a follow-up and YOLO continues)
 - Build's tests still fail after one automatic retry
 - Review still requests changes after the allowed Build ↔ Review fix rounds (default 2)
+- Testing finds a failure (no retry, no automatic fix: the card shows the failure and waits)
 - the ticket's estimated cost passes your cap (optional)
 
 It always stops before pushing: **Push & open draft PR** stays a click. By default one YOLO ticket runs
@@ -252,8 +267,8 @@ git; never share or zip this folder):
 | `settings.json` | Jira site, email and token; API key; Telegram bot token; repositories (readable only by you) |
 | `state.json` | Cards and stage runs |
 | `stages.local.json` | Your stage defaults from the Stages tab |
-| `runs/<KEY>/` | Stage outputs, activity logs, downloaded ticket images |
-| `worktrees/<KEY>/` | Git worktrees for Build and Review |
+| `runs/<KEY>/` | Stage outputs, activity logs, downloaded ticket images, Testing's test files |
+| `worktrees/<KEY>/` | Git worktrees for Build, Review and Testing |
 | `usage.json`, `telegram.json`, `telegram-history.jsonl` | Usage stats, Telegram reply routing and chat history |
 
 Optional environment variables, in your shell or a `.env` file next to `package.json` (see

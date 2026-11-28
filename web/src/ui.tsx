@@ -1,4 +1,4 @@
-import type { Card, PipelineState, RunStatus, Verdict } from '../../shared/types.ts';
+import type { Card, PipelineState, RunStatus, StageDef, Verdict } from '../../shared/types.ts';
 import { MODEL_OPTIONS } from '../../shared/types.ts';
 
 export function modelLabel(id: string): string {
@@ -42,6 +42,10 @@ export function duration(from: string, to?: string): string {
 
 export const yoloOn = (card: Card, yoloDefault: boolean) => card.yolo ?? yoloDefault;
 
+/** What a stage's agent may do, in a few words. Testing runs the app and test tools but can't commit. */
+export const accessLabel = (stage: Pick<StageDef, 'id' | 'tools'>) =>
+  stage.id === 'testing' ? "tests the app, can't commit" : stage.tools === 'edit' ? 'can edit code' : 'read-only';
+
 const PIPELINE_TEXT: Record<PipelineState['state'], string> = {
   idle: 'YOLO', queued: 'Queued', running: 'Auto', stopped: 'Stopped', finished: 'Ready for PR',
 };
@@ -59,11 +63,12 @@ export function YoloBadge({ card, yoloDefault }: { card: Card; yoloDefault: bool
 
 const VERDICT_TEXT: Record<Verdict['code'], string> = {
   READY: 'Ready', NEEDS_INPUT: 'Needs input', TESTS_FAILING: 'Tests failing', APPROVED: 'Approved', CHANGES_REQUESTED: 'Changes requested',
+  PASSED: '✓ Tests passed', FAILED: '✕ Tests failed',
 };
 
 export function VerdictChip({ verdict }: { verdict?: Verdict }) {
   if (!verdict) return null;
-  const tone = verdict.code === 'READY' || verdict.code === 'APPROVED' ? 'ok' : 'warn';
+  const tone = ['READY', 'APPROVED', 'PASSED'].includes(verdict.code) ? 'ok' : verdict.code === 'FAILED' ? 'fail' : 'warn';
   return (
     <span className={`verdict verdict-${tone}`} title={verdict.detail}>
       {VERDICT_TEXT[verdict.code]}

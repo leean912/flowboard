@@ -1,6 +1,6 @@
 // Types shared by the server and the web UI.
 
-export const STAGE_IDS = ['brainstorm', 'plan', 'build', 'review'] as const;
+export const STAGE_IDS = ['brainstorm', 'plan', 'build', 'review', 'testing'] as const;
 export type StageId = (typeof STAGE_IDS)[number];
 
 export const COLUMNS = ['todo', ...STAGE_IDS, 'done'] as const;
@@ -109,7 +109,7 @@ export interface PendingQuestion {
   askedAt: string;
 }
 
-export type VerdictCode = 'READY' | 'NEEDS_INPUT' | 'TESTS_FAILING' | 'APPROVED' | 'CHANGES_REQUESTED';
+export type VerdictCode = 'READY' | 'NEEDS_INPUT' | 'TESTS_FAILING' | 'APPROVED' | 'CHANGES_REQUESTED' | 'PASSED' | 'FAILED';
 export interface Verdict {
   code: VerdictCode;
   detail?: string;

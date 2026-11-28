@@ -4,7 +4,7 @@ import type { ImageMode, StageDef, StagesResponse, YoloSettings } from '../../sh
 import { IMAGE_MODES } from '../../shared/types.ts';
 import { api, subscribe } from './api.ts';
 import { EffortSelect, ModelSelect, SkillPicker } from './fields.tsx';
-import { Toggle } from './ui.tsx';
+import { accessLabel, Toggle } from './ui.tsx';
 
 export function Stages(props: { notify: (m: string) => void; onSaved: () => void }) {
   const [data, setData] = useState<StagesResponse | null>(null);
@@ -71,7 +71,7 @@ function StageEditor(props: {
     <div className="stage-edit">
       <div className="stage-edit-head">
         <h3>{stage.title}</h3>
-        <span className="muted small">{stage.tools === 'edit' ? 'can edit code' : 'read-only'}</span>
+        <span className="muted small">{accessLabel(stage)}</span>
         {props.customized && <span className="badge">customized</span>}
         <span className="spacer" />
         {props.customized && (
@@ -183,9 +183,9 @@ function YoloPanel(props: { notify: (m: string) => void; onSaved: () => void }) 
     <section className="panel">
       <h2>⚡ YOLO</h2>
       <p className="muted small">
-        With YOLO on, a ticket you drag into a stage runs through Plan, Build and Review on its own. It stops for you when a stage
-        fails, an agent needs your input, tests keep failing, review still wants changes after the fix rounds, or the cost cap is
-        reached. It always stops before pushing: opening the PR stays a click.
+        With YOLO on, a ticket you drag into a stage runs through Plan, Build, Review and Testing on its own. It stops for you when a
+        stage fails, an agent needs your input, tests keep failing in Build, review still wants changes after the fix rounds, Testing
+        finds a failure, or the cost cap is reached. It always stops before pushing: opening the PR stays a click.
       </p>
       <Toggle checked={y.defaultOn} label="On by default for all tickets" onChange={(v) => update({ defaultOn: v }, true)} />
       <div className="form-grid">

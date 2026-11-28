@@ -8,7 +8,7 @@ import { getUsageSummary } from '../usage.ts';
 import { answerQuestion, pendingQuestion } from '../questions.ts';
 
 const TITLES: Record<Column, string> = {
-  todo: 'To Do', brainstorm: 'Brainstorm', plan: 'Plan', build: 'Build', review: 'Review', done: 'Done',
+  todo: 'To Do', brainstorm: 'Brainstorm', plan: 'Plan', build: 'Build', review: 'Review', testing: 'Testing', done: 'Done',
 };
 const STATUS: Record<RunStatus, string> = {
   idle: 'idle', running: 'running', paused: 'paused', done: 'done', failed: 'failed', cancelled: 'stopped',
@@ -45,10 +45,11 @@ export function parseColumn(name: string): Column {
   const n = name.toLowerCase().replace(/[^a-z]/g, '');
   const map: Record<string, Column> = {
     todo: 'todo', backlog: 'todo', brainstorm: 'brainstorm', brainstorming: 'brainstorm', plan: 'plan', planning: 'plan',
-    build: 'build', building: 'build', implement: 'build', review: 'review', reviewing: 'review', done: 'done', finished: 'done',
+    build: 'build', building: 'build', implement: 'build', review: 'review', reviewing: 'review',
+    testing: 'testing', test: 'testing', tests: 'testing', qa: 'testing', done: 'done', finished: 'done',
   };
   const c = map[n];
-  if (!c) throw new Error(`Unknown stage "${name}". Use one of: To Do, Brainstorm, Plan, Build, Review, Done.`);
+  if (!c) throw new Error(`Unknown stage "${name}". Use one of: To Do, Brainstorm, Plan, Build, Review, Testing, Done.`);
   return c;
 }
 

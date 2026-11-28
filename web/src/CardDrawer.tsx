@@ -5,7 +5,7 @@ import { api, subscribe } from './api.ts';
 import { EffortSelect, ModelSelect, SkillPicker } from './fields.tsx';
 import { TicketView } from './TicketView.tsx';
 import { QuestionPanel } from './Question.tsx';
-import { COST_HINT, duration, modelLabel, PrChip, StatusPill, timeAgo, Toggle, totalCost, VerdictChip, YoloBadge, yoloOn } from './ui.tsx';
+import { accessLabel, COST_HINT, duration, modelLabel, PrChip, StatusPill, timeAgo, Toggle, totalCost, VerdictChip, YoloBadge, yoloOn } from './ui.tsx';
 
 function YoloControl({ card, yoloDefault, notify }: { card: Card; yoloDefault: boolean; notify: (m: string) => void }) {
   const on = yoloOn(card, yoloDefault);
@@ -16,7 +16,7 @@ function YoloControl({ card, yoloDefault, notify }: { card: Card; yoloDefault: b
       <Toggle
         checked={on}
         label="⚡ YOLO for this ticket"
-        title="Advance through Plan, Build and Review automatically, stopping at checkpoints"
+        title="Advance through Plan, Build, Review and Testing automatically, stopping at checkpoints"
         onChange={(v) => set(v === yoloDefault ? null : v)}
       />
       <span className="muted small">{card.yolo === undefined ? `(default: ${yoloDefault ? 'on' : 'off'})` : '(set for this card)'}</span>
@@ -155,7 +155,7 @@ export function CardDrawer(props: {
                 {run ? `Re-run ${def.title}` : `Run ${def.title}`}
               </button>
             )}
-            {stage === 'review' && run?.status === 'done' && !card.prUrl && (
+            {(stage === 'review' || (stage === 'testing' && run?.verdict?.code === 'PASSED')) && run?.status === 'done' && !card.prUrl && card.runs.review?.hasOutput && (
               <button
                 className="btn"
                 onClick={() =>
@@ -181,15 +181,20 @@ export function CardDrawer(props: {
             )}
           </div>
           {run?.error && !isActiveStatus(run.status) && <div className="banner error inline">{run.error}</div>}
-          {run?.status === 'done' && run.verdict?.detail && run.verdict.code !== 'READY' && run.verdict.code !== 'APPROVED' && (
+          {run?.status === 'done' && run.verdict?.code === 'FAILED' && (
+            <div className="banner error inline">
+              <strong>Tests failed.</strong> {run.verdict.detail ?? 'See the test report below.'}
+            </div>
+          )}
+          {run?.status === 'done' && run.verdict?.detail && !['READY', 'APPROVED', 'PASSED', 'FAILED'].includes(run.verdict.code) && (
             <div className="banner info inline">
               <strong>{run.verdict.code === 'NEEDS_INPUT' ? 'The agent needs your input:' : 'Agent status:'}</strong>{' '}
               {run.verdict.detail}
               {run.verdict.code === 'NEEDS_INPUT' && ' Answer below with a follow-up.'}
             </div>
           )}
-          {!run && stage === 'review' && !card.worktreePath && (
-            <p className="muted small">Review runs on the branch that Build creates, so run Build first.</p>
+          {!run && (stage === 'review' || stage === 'testing') && !card.worktreePath && (
+            <p className="muted small">{def.title} runs on the branch that Build creates, so run Build first.</p>
           )}
 
           {run?.question && <QuestionPanel cardKey={card.key} question={run.question} notify={notify} />}
@@ -243,7 +248,7 @@ function StageConfig({ card, def, notify }: { card: Card; def: StageDef; notify:
         <span className="muted small">
           {modelLabel(model)} · {effort}
           {selected.length > 0 && ` · ${selected.length} skill${selected.length > 1 ? 's' : ''}`}
-          {def.tools === 'edit' ? ' · can edit code' : ' · read-only'}
+          {` · ${accessLabel(def)}`}
         </span>
       </button>
       {open && (
@@ -321,7 +326,7 @@ function StageOutput({ card, stage, notify }: { card: Card; stage: StageId; noti
     <section className="output">
       <div className="subtabs">
         <button className={tab === 'output' ? 'active' : ''} onClick={() => setTab('output')}>
-          {stage === 'review' ? 'PR description' : stage === 'build' ? 'Build report' : 'Output'}
+          {stage === 'review' ? 'PR description' : stage === 'build' ? 'Build report' : stage === 'testing' ? 'Test report' : 'Output'}
         </button>
         <button className={tab === 'log' ? 'active' : ''} onClick={() => setTab('log')}>
           Activity {active && <span className="pulse" />}

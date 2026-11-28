@@ -17,7 +17,7 @@ import {
   updateCard, worktreeDir, writeOutput,
 } from './store.ts';
 import {
-  branchName, commitAll, commitsAhead, detectBaseBranch, ensureWorktree, isGitRepo, openDraftPr, removeWorktree,
+  branchName, commitAll, commitsAhead, detectBaseBranch, ensureWorktree, isGitRepo, openDraftPr, removeWorktree, uncommittedFiles,
 } from './git.ts';
 
 /** Feeds user messages into a running session (Agent SDK streaming input mode). */
@@ -102,6 +102,9 @@ function isReadOnlyCommand(command: string): boolean {
     .every((seg) => READ_ONLY_COMMANDS.some((p) => seg === p || seg.startsWith(p + ' ')));
 }
 
+// Testing reports on the branch without changing it, so git commands that rewrite it are blocked there.
+const CHANGES_BRANCH = /\bgit\s+(commit|reset|rebase|merge|cherry-pick|revert|am)\b/;
+
 const DANGEROUS = [
   /\bgit\s+push\b/, /\bgh\s/, /\bsudo\b/, /\bgit\s+remote\b/, /\bgit\s+worktree\b/, /\bgit\s+config\s+--global\b/,
   /\brm\s+-[a-zA-Z]*[rf][a-zA-Z]*\s+(\/|~|\$HOME)(\s|$|\/\s*$)/, /\bcurl\b[^|]*\|\s*(ba|z)?sh\b/,
@@ -112,7 +115,8 @@ function within(dir: string, file: string): boolean {
   return !rel.startsWith('..') && !path.isAbsolute(rel);
 }
 
-function makePolicy(policy: ToolPolicy, cwd: string, who: { key: string; stage: StageId }): CanUseTool {
+/** `writable`: folders outside the worktree the agent may also write to (Testing's test files). */
+function makePolicy(policy: ToolPolicy, cwd: string, who: { key: string; stage: StageId }, writable: string[] = []): CanUseTool {
   return async (toolName, input, { signal }) => {
     if (SAFE_TOOLS.has(toolName)) return { behavior: 'allow', updatedInput: input };
     if (toolName === 'AskUserQuestion') {
@@ -128,6 +132,9 @@ function makePolicy(policy: ToolPolicy, cwd: string, who: { key: string; stage: 
           ? { behavior: 'allow', updatedInput: input }
           : { behavior: 'deny', message: 'This stage is read-only: only read-only shell commands (git log/diff/show, ls, cat, grep, find...) are allowed. Do not modify anything.' };
       }
+      if (who.stage === 'testing' && CHANGES_BRANCH.test(command)) {
+        return { behavior: 'deny', message: 'The Testing stage checks the branch without changing it: committing and rewriting history are blocked. Report what fails instead of fixing it.' };
+      }
       const bad = DANGEROUS.find((re) => re.test(command));
       return bad
         ? { behavior: 'deny', message: `Blocked by Flowboard policy (${bad.source}). Pushing and opening PRs happen in a later step that the user triggers.` }
@@ -136,7 +143,7 @@ function makePolicy(policy: ToolPolicy, cwd: string, who: { key: string; stage: 
     if (toolName === 'Edit' || toolName === 'Write') {
       if (policy === 'read-only') return { behavior: 'deny', message: 'This stage is read-only. Do not modify files.' };
       const file = String(input.file_path ?? '');
-      return within(cwd, file)
+      return within(cwd, file) || writable.some((dir) => path.isAbsolute(file) && within(dir, file))
         ? { behavior: 'allow', updatedInput: input }
         : { behavior: 'deny', message: `Only files inside the ticket worktree (${cwd}) may be changed.` };
     }
@@ -150,6 +157,7 @@ const STAGE_TITLES: Record<StageId, string> = {
   plan: 'Plan (output of the plan stage)',
   build: 'Build report (output of the build stage)',
   review: 'Review',
+  testing: 'Test report (output of the testing stage)',
 };
 
 export function buildPrompt(ticket: TicketDetail, stage: StageId, extra?: string, images?: PreparedImages): string {
@@ -308,6 +316,10 @@ const STATUS_RULES: Record<StageId, string> = {
     'STATUS: APPROVED   (ready for a pull request; you fixed any small issues yourself)\n' +
     'STATUS: CHANGES_REQUESTED: <short list of what must change>   (problems too big to fix during review)\n' +
     'STATUS: NEEDS_INPUT: <the one question you need answered>',
+  testing:
+    'STATUS: PASSED   (every test case passed)\n' +
+    'STATUS: FAILED: <short summary of what failed>\n' +
+    'STATUS: NEEDS_INPUT: <what you need to be able to test, e.g. a running emulator or a test login>   (only when you could not test at all)',
 };
 
 function statusInstructions(stage: StageId): string {
@@ -317,7 +329,7 @@ function statusInstructions(stage: StageId): string {
   );
 }
 
-const VERDICT_CODES: VerdictCode[] = ['READY', 'NEEDS_INPUT', 'TESTS_FAILING', 'APPROVED', 'CHANGES_REQUESTED'];
+const VERDICT_CODES: VerdictCode[] = ['READY', 'NEEDS_INPUT', 'TESTS_FAILING', 'APPROVED', 'CHANGES_REQUESTED', 'PASSED', 'FAILED'];
 
 /** Pulls the last "STATUS: CODE[: detail]" line out of the agent's final message. */
 export function extractVerdict(text: string): { output: string; verdict?: Verdict } {
@@ -378,8 +390,8 @@ export function startStage(key: string, stage: StageId, followUp?: string, opts:
   const skills = ov.skills ?? def.skills;
   const prev = card.runs[stage];
   if (followUp && !prev?.sessionId) throw new Error('Run this stage once before sending follow-ups.');
-  if (stage === 'review' && !(card.worktreePath && fs.existsSync(card.worktreePath))) {
-    throw new Error('Run the Build stage first: Review works on the branch Build creates.');
+  if ((stage === 'review' || stage === 'testing') && !(card.worktreePath && fs.existsSync(card.worktreePath))) {
+    throw new Error(`Run the Build stage first: ${def.title} works on the branch Build creates.`);
   }
 
   const startingOver = !followUp && !opts.continueRun;
@@ -449,8 +461,20 @@ export function startStage(key: string, stage: StageId, followUp?: string, opts:
         log('system', `No repository mapped for ${ticket.projectKey}: working from the ticket only. Map one in Settings for code context.`);
       }
 
+      // Testing keeps the flows, scripts and screenshots it makes with the ticket's run, out of the repo (and the PR).
+      const testFiles = stage === 'testing' ? path.join(runDir(key), 'testing-files') : undefined;
+      if (testFiles) {
+        if (startingOver) fs.rmSync(testFiles, { recursive: true, force: true });
+        fs.mkdirSync(testFiles, { recursive: true });
+      }
+
       const c = getCard(key)!;
       let instructions = fill(def.instructions, { key, baseBranch: c.baseBranch ?? 'main', branch: c.branch ?? '' });
+      if (testFiles) {
+        instructions +=
+          `\n\nPut the test flows, scripts, screenshots and recordings you create in ${testFiles}, not in the worktree: ` +
+          'that folder is kept with this ticket and stays out of the pull request. Refer to saved files by name in your report.';
+      }
       instructions += statusInstructions(stage);
       if (skills.length) {
         instructions +=
@@ -510,9 +534,9 @@ export function startStage(key: string, stage: StageId, followUp?: string, opts:
           tools: TOOLS[def.tools],
           disallowedTools: DENY_RULES,
           permissionMode: 'default',
-          canUseTool: makePolicy(def.tools, cwd, { key, stage }),
+          canUseTool: makePolicy(def.tools, cwd, { key, stage }, testFiles ? [testFiles] : []),
           plugins,
-          additionalDirectories: prepared.dir ? [prepared.dir] : undefined,
+          additionalDirectories: [prepared.dir, testFiles].filter((d): d is string => !!d),
           env,
         },
       });
@@ -553,6 +577,13 @@ export function startStage(key: string, stage: StageId, followUp?: string, opts:
       if (verdict) log('system', `Status: ${verdict.code}${verdict.detail ? ` · ${verdict.detail}` : ''}`);
       if (stage === 'build' && (await commitAll(cwd, `${key}: ${ticket.summary}`))) {
         log('system', 'Committed changes the agent left uncommitted.');
+      }
+      if (stage === 'testing') {
+        const left = await uncommittedFiles(cwd);
+        if (left.length) {
+          log('system', `Testing left uncommitted changes in the worktree: ${left.slice(0, 10).join(', ')}${left.length > 10 ? ` and ${left.length - 10} more` : ''}. ` +
+            '"Push & open draft PR" would commit them, so undo them in the worktree if they don\'t belong in the PR.', true);
+        }
       }
       log('result', `Done in ${result.num_turns} turns · $${result.total_cost_usd.toFixed(2)}`);
       updateCard(key, (card) => {

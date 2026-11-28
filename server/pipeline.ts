@@ -5,15 +5,16 @@
 //   - an agent reports NEEDS_INPUT
 //   - Build reports TESTS_FAILING after one retry
 //   - Review reports CHANGES_REQUESTED after the allowed Build ↔ Review fix rounds
+//   - Testing reports FAILED (nothing is retried or fixed: the card shows the failure and waits for you)
 //   - the ticket's estimated cost passes the cap
-// It ends after Review; pushing and opening the PR stays a click.
+// It ends after Testing passes; pushing and opening the PR stays a click.
 import type { Card, Column, PipelineState, StageId } from '../shared/types.ts';
 import { isActiveStatus, STAGE_IDS } from '../shared/types.ts';
 import { announce } from './notify.ts';
 import { appendLog, getCard, getSettings, listCards, readOutput, updateCard } from './store.ts';
 import { isRunning, isWaiting, moveCard, runEvents, startStage, type StageFinished } from './runner.ts';
 
-const NEXT: Partial<Record<StageId, StageId>> = { brainstorm: 'plan', plan: 'build', build: 'review' };
+const NEXT: Partial<Record<StageId, StageId>> = { brainstorm: 'plan', plan: 'build', build: 'review', review: 'testing' };
 const isStage = (c: Column): c is StageId => (STAGE_IDS as readonly string[]).includes(c);
 
 export function yoloOn(card: Card): boolean {
@@ -170,9 +171,14 @@ function onFinished(ev: StageFinished) {
       }
       return stop(key, stage, `Review still requests changes after ${yolo.maxFixRounds} fix round(s): ${v.detail ?? ''}`);
     }
-    setPipeline(key, { state: 'finished', reason: 'Reviewed and ready: push & open the draft PR when you are.' });
-    note(key, stage, 'YOLO finished: ready for a pull request.');
-    announce({ type: 'pipeline', key, stage, state: 'finished', reason: 'Reviewed and ready for a pull request.' });
+  }
+
+  if (stage === 'testing') {
+    if (v?.code === 'FAILED') return stop(key, stage, `Tests failed: ${v.detail ?? 'see the test report'}`);
+    if (v?.code !== 'PASSED') return stop(key, stage, 'Testing ended without saying whether the tests passed. Check the test report.');
+    setPipeline(key, { state: 'finished', reason: 'Tested and ready: push & open the draft PR when you are.' });
+    note(key, stage, 'YOLO finished: tests passed, ready for a pull request.');
+    announce({ type: 'pipeline', key, stage, state: 'finished', reason: 'Tests passed. Ready for a pull request.' });
     return processQueue();
   }
 

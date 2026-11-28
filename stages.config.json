@@ -40,6 +40,16 @@
       "tools": "edit",
       "images": "files",
       "instructions": "You are in the REVIEW stage for a Jira ticket. Review the changes on this branch against the base branch (run `git diff {{baseBranch}}...HEAD` and `git log {{baseBranch}}..HEAD`). Check correctness against the ticket and plan, missing tests, and obvious bugs. Fix clear, small problems directly and commit them; describe anything larger instead of fixing it. Do not push and do not open pull requests.\n\nYour final message becomes the pull request. Its FIRST LINE must be the PR title, starting with the ticket key (for example `ABC-123: Add retry to sync job`). Then a blank line, then the PR body in markdown with: ## Summary, ## Changes, ## Testing, ## Review notes (what you checked, what you fixed, anything the human reviewer should look at)."
+    },
+    {
+      "id": "testing",
+      "title": "Testing",
+      "model": "claude-sonnet-5-5",
+      "effort": "medium",
+      "skills": [],
+      "tools": "edit",
+      "images": "attach",
+      "instructions": "You are in the TESTING stage for a Jira ticket: a QA pass on the running app. You are in the ticket's git worktree, on the branch that Build and Review produced. Test the change the way a user would and report what you find. Do not change the code, do not commit and do not push: if something is broken, report it, do not fix it.\n\nHow to test: follow the testing skills and instructions you were given (for example Maestro flows on an emulator or a real device, or Playwright in a browser). If you have none, work out how to run the app from the repository (README, package scripts, Makefile) and test it with the tools available on this machine. Don't re-run the unit tests, type checks or linters: Build already did.\n\nWhat to test: each acceptance criterion in the ticket (or, if it has none, the behaviour the ticket and the plan describe), plus a quick check that the flows around the change still work. Compare the screens with any mockups attached to the ticket.\n\nIf you can't test at all (no device or emulator, the app won't start, a login or service you don't have), stop and say exactly what's missing. That is not a test failure.\n\nYour final message is saved as the test report. Write it in markdown with these sections:\n## Result\nOne line: passed or failed, and the headline.\n## How it was tested\nDevice, emulator or browser, the build or URL, and the skills or tools used.\n## Test cases\nFor each: the steps, what you expected, what happened, and passed or failed. Name any screenshots or recordings you saved.\n## Failures\nFor each failure: steps to reproduce, expected and actual result, and any error output. Write \"None\" if everything passed."
     }
   ]
 }

@@ -329,7 +329,7 @@ async function sendAgents() {
 
 /**
  * What can happen next after a stage, from the card's state right now: move on (and open the PR after
- * Review) once it's done, or re-run it if it failed. Nothing while one of the ticket's agents is running
+ * Review, or after Testing passes) once it's done, or re-run it if it failed or its tests failed. Nothing while one of the ticket's agents is running
  * or after the card has moved past this stage, so buttons on older messages don't offer stale steps.
  */
 function nextStepButtons(key: string, stage: StageId): Keyboard {
@@ -340,10 +340,13 @@ function nextStepButtons(key: string, stage: StageId): Keyboard {
     return [[{ text: `▶ Re-run ${A.columnTitle(stage)}`, callback_data: `rr|${key}|${stage}` }]];
   }
   if (run.status !== 'done' || card.column !== stage) return [];
+  if (stage === 'testing' && run.verdict?.code === 'FAILED') {
+    return [[{ text: `▶ Re-run ${A.columnTitle(stage)}`, callback_data: `rr|${key}|${stage}` }]];
+  }
   const rows: Keyboard = [];
   const nextCol = A.nextColumn(stage);
   if (nextCol && A.isStage(nextCol)) rows.push([{ text: `▶ Move to ${A.columnTitle(nextCol)}`, callback_data: `mv|${key}|${nextCol}` }]);
-  if (stage === 'review' && !card.prUrl) rows.push([{ text: '🚀 Push & open draft PR', callback_data: `pr|${key}` }]);
+  if ((stage === 'review' || stage === 'testing') && !card.prUrl) rows.push([{ text: '🚀 Push & open draft PR', callback_data: `pr|${key}` }]);
   return rows;
 }
 
@@ -473,17 +476,19 @@ async function onStageFinished(ev: StageFinished) {
   // YOLO decides what's next; its own notice covers stops and the finish.
   const yolo = yoloOn(card) && card.pipeline;
   if (yolo && (card.pipeline!.state === 'stopped' || card.pipeline!.state === 'finished')) return;
-  if (!t.notify.stageDone) return;
+  const testsFailed = ev.stage === 'testing' && ev.verdict?.code === 'FAILED';
+  if (!(testsFailed ? t.notify.failures : t.notify.stageDone)) return;
 
   const run = card.runs[ev.stage];
-  const verdict = ev.verdict && ev.verdict.code !== 'READY' && ev.verdict.code !== 'APPROVED'
+  const verdict = ev.verdict && !['READY', 'APPROVED', 'PASSED', 'FAILED'].includes(ev.verdict.code)
     ? `\n<b>${h(ev.verdict.code.replace('_', ' ').toLowerCase())}</b>${ev.verdict.detail ? `: ${h(ev.verdict.detail)}` : ''}`
-    : '';
+    : testsFailed && ev.verdict!.detail ? `\n\n${h(ev.verdict!.detail)}` : '';
   const body = t.includeDetails ? `\n\n${h(snippet(readOutput(ev.key, ev.stage)))}` : '';
   const cost = run?.costUsd !== undefined ? ` · ~$${run.costUsd.toFixed(2)}` : '';
   const next = yolo && card.pipeline!.state === 'running' && isRunning(ev.key) ? `\n\n⚡ YOLO continues: ${A.columnTitle(card.column)} started.` : '';
   const keyboard: Keyboard = [...nextStepButtons(ev.key, ev.stage), [{ text: '📄 Full output', callback_data: `out|${ev.key}|${ev.stage}` }]];
-  return send(`✅ ${head} done (${h(A.modelName(run?.model ?? ''))}${cost})\n${summary}${verdict}${body}${next}`, { html: true, thread, keyboard });
+  const outcome = testsFailed ? `❌ ${head}: tests failed` : ev.stage === 'testing' && ev.verdict?.code === 'PASSED' ? `✅ ${head}: tests passed` : `✅ ${head} done`;
+  return send(`${outcome} (${h(A.modelName(run?.model ?? ''))}${cost})\n${summary}${verdict}${body}${next}`, { html: true, thread, keyboard });
 }
 
 async function onNoticeMessage(n: Notice) {
@@ -513,9 +518,12 @@ async function onNoticeMessage(n: Notice) {
     if (!t.notify.yolo || n.reason.startsWith('Needs your input')) return; // the question was sent already
     const thread = { key: n.key, stage: n.stage };
     if (n.state === 'finished') {
-      return send(`⚡ <b>${h(n.key)}</b> YOLO finished\n${h(getCard(n.key)?.ticket.summary ?? '')}\n\nReviewed and ready for a pull request.`, {
+      return send(`⚡ <b>${h(n.key)}</b> YOLO finished\n${h(getCard(n.key)?.ticket.summary ?? '')}\n\n${h(n.reason)}`, {
         html: true, thread,
-        keyboard: [[{ text: '🚀 Push & open draft PR', callback_data: `pr|${n.key}` }], [{ text: '📄 PR description', callback_data: `out|${n.key}|review` }]],
+        keyboard: [
+          [{ text: '🚀 Push & open draft PR', callback_data: `pr|${n.key}` }],
+          [{ text: '📄 PR description', callback_data: `out|${n.key}|review` }, { text: '🧪 Test report', callback_data: `out|${n.key}|testing` }],
+        ],
       });
     }
     return send(`⚡ <b>${h(n.key)}</b> YOLO stopped in ${A.columnTitle(n.stage)}\n\n${h(n.reason)}`, {

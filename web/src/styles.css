@@ -210,8 +210,8 @@ label, .label { display: flex; flex-direction: column; gap: 5px; font-size: 12px
 .board {
   flex: 1;
   display: grid;
-  grid-template-columns: repeat(6, minmax(250px, 1fr));
-  gap: 12px;
+  grid-template-columns: repeat(7, minmax(180px, 1fr));
+  gap: 10px;
   padding: 16px;
   overflow-x: auto;
   min-height: 0;
@@ -274,7 +274,7 @@ label, .label { display: flex; flex-direction: column; gap: 5px; font-size: 12px
 .card:hover { border-color: var(--border-strong); }
 .card:active { cursor: grabbing; }
 .card.running { border-color: var(--run); cursor: pointer; }
-.card-top { display: flex; align-items: center; gap: 8px; }
+.card-top { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; }
 .key { font-family: var(--mono); font-size: 12px; font-weight: 600; }
 .prio { margin-left: auto; font-size: 11px; color: var(--muted); }
 .prio-highest, .prio-high, .prio-critical, .prio-blocker { color: var(--err); }
@@ -286,8 +286,11 @@ label, .label { display: flex; flex-direction: column; gap: 5px; font-size: 12px
   -webkit-box-orient: vertical;
   overflow: hidden;
 }
-.card-foot { display: flex; align-items: center; gap: 6px; }
+.card-foot { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 6px; }
+.card-foot .pill, .card-foot .verdict { white-space: nowrap; }
 .hint { font-size: 11px; color: var(--accent); font-weight: 500; }
+/* Long stop reasons (e.g. which tests failed) are clamped on the card; the full text is in its title and the drawer. */
+.card .hint { display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
 
 /* ---------- drawer ---------- */
 .drawer-backdrop {
@@ -435,7 +438,7 @@ label, .label { display: flex; flex-direction: column; gap: 5px; font-size: 12px
 }
 
 @media (max-width: 720px) {
-  .board { grid-template-columns: repeat(6, 82vw); scroll-snap-type: x mandatory; }
+  .board { grid-template-columns: repeat(7, 82vw); scroll-snap-type: x mandatory; }
   .column { scroll-snap-align: start; }
   .config-grid, .form-grid, .skill-add { grid-template-columns: 1fr; }
   .drawer-body, .drawer-head { padding-left: 16px; padding-right: 16px; }
@@ -655,6 +658,7 @@ button.stats-head { cursor: pointer; }
 .verdict { font-size: 11px; font-weight: 600; padding: 1px 7px; border-radius: 999px; }
 .verdict-ok { background: var(--ok-soft); color: var(--ok); }
 .verdict-warn { background: var(--err-soft); color: var(--warn); }
+.verdict-fail { background: var(--err-soft); color: var(--err); }
 .yolo-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .yolo-status { flex-basis: 100%; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 13px; padding: 8px 10px; border-radius: 8px; background: var(--surface-2); }
 .yolo-status-stopped { background: var(--err-soft); }
