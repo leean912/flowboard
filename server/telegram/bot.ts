@@ -522,7 +522,10 @@ async function onNoticeMessage(n: Notice) {
         html: true, thread,
         keyboard: [
           [{ text: '🚀 Push & open draft PR', callback_data: `pr|${n.key}` }],
-          [{ text: '📄 PR description', callback_data: `out|${n.key}|review` }, { text: '🧪 Test report', callback_data: `out|${n.key}|testing` }],
+          [
+            ...(readOutput(n.key, 'review')?.trim() ? [{ text: '📄 PR description', callback_data: `out|${n.key}|review` }] : []),
+            { text: '🧪 Test report', callback_data: `out|${n.key}|testing` },
+          ],
         ],
       });
     }

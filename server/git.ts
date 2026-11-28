@@ -102,6 +102,17 @@ export async function uncommittedFiles(cwd: string): Promise<string[]> {
   }
 }
 
+/** What the branch changes against `base`: its commit subjects, a per-file summary and the diff ('' if too big to read). */
+export async function branchChanges(cwd: string, base: string): Promise<{ head: string; commits: string; stat: string; diff: string }> {
+  const [head, commits, stat, diff] = await Promise.all([
+    sh('git', ['rev-parse', 'HEAD'], cwd),
+    sh('git', ['log', '--format=- %s', `${base}..HEAD`], cwd),
+    sh('git', ['diff', '--stat', `${base}...HEAD`], cwd),
+    sh('git', ['diff', `${base}...HEAD`], cwd).catch(() => ''),
+  ]);
+  return { head, commits, stat, diff };
+}
+
 export async function commitsAhead(cwd: string, base: string): Promise<number> {
   return Number(await sh('git', ['rev-list', '--count', `${base}..HEAD`], cwd));
 }

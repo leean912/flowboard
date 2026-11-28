@@ -117,6 +117,8 @@ If a stage fails, the card drawer shows why. See [Troubleshooting](#troubleshoot
     makes go in `.flowboard/runs/<KEY>/testing-files/`, outside your repo, so they stay out of the PR.
   - The card shows **✓ Tests passed** or **✕ Tests failed** with the reason; the test report lists each
     test case. When tests fail, nothing else happens: fix it with a Build follow-up, then re-run Testing.
+  - When tests pass, **Push & open draft PR** appears on Testing too. If the ticket skipped Review,
+    Claude writes the PR description from the ticket and the diff (with Review's model) before pushing.
   - If it can't test at all (no emulator running, a login it doesn't have), it says what's missing
     instead of failing.
 - **Reset card** removes the worktree and stage outputs (the git branch is kept).

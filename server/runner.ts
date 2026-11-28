@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import { EventEmitter } from 'node:events';
 import path from 'node:path';
 import { query, type CanUseTool, type Query, type SDKMessage, type SDKResultMessage, type SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
-import type { Column, LogEvent, RunStatus, StageId, Ticket, TicketDetail, ToolPolicy, Verdict, VerdictCode } from '../shared/types.ts';
+import type { Card, Column, LogEvent, RunStatus, StageId, Ticket, TicketDetail, ToolPolicy, Verdict, VerdictCode } from '../shared/types.ts';
 import { isActiveStatus, STAGE_IDS } from '../shared/types.ts';
 import { getTicketDetail } from './jira.ts';
 import { listInstalledPlugins, pluginsForSkills } from './skills.ts';
@@ -17,7 +17,7 @@ import {
   updateCard, worktreeDir, writeOutput,
 } from './store.ts';
 import {
-  branchName, commitAll, commitsAhead, detectBaseBranch, ensureWorktree, isGitRepo, openDraftPr, removeWorktree, uncommittedFiles,
+  branchChanges, branchName, commitAll, commitsAhead, detectBaseBranch, ensureWorktree, isGitRepo, openDraftPr, removeWorktree, uncommittedFiles,
 } from './git.ts';
 
 /** Feeds user messages into a running session (Agent SDK streaming input mode). */
@@ -711,31 +711,116 @@ export function moveCard(key: string, to: Column) {
   startStage(key, to);
 }
 
-/** Pushes the branch and opens a draft PR from the review output. */
+/** Splits a written PR into its title (first line, with the ticket key) and body. */
+function splitPr(text: string, key: string): { title: string; body: string } {
+  const [firstLine, ...rest] = text.trim().split('\n');
+  let title = firstLine.replace(/^#+\s*/, '').replace(/^\*\*(.*)\*\*$/, '$1').replace(/^title:\s*/i, '').trim();
+  if (!title.includes(key)) title = `${key}: ${title}`;
+  return { title, body: rest.join('\n').trim() };
+}
+
+const clip = (text: string, max: number, what: string) =>
+  text.length > max ? `${text.slice(0, max)}\n… (${what} cut off here: ${text.length - max} more characters)` : text;
+
+/**
+ * For a ticket that skipped Review: asks Claude (Review's model, low effort) to write the PR from the
+ * ticket and the branch's diff. Saved per commit, so retrying after a failed push doesn't write it again.
+ */
+async function writePrDescription(key: string, card: Card): Promise<{ title: string; body: string }> {
+  const changes = await branchChanges(card.worktreePath!, card.baseBranch!);
+  const saved = path.join(runDir(key), 'pr-description.json');
+  try {
+    const prev = JSON.parse(fs.readFileSync(saved, 'utf8'));
+    if (prev.head === changes.head && prev.title && prev.body) return prev;
+  } catch {}
+
+  const description = await getTicketDetail(key).then((t) => t.description, () => '');
+  const context = [
+    `# Ticket ${key}: ${card.ticket.summary}\n\n${clip(description || '(no description)', 8000, 'description')}`,
+    ...(['plan', 'build'] as const).flatMap((s) => {
+      const out = readOutput(key, s)?.trim();
+      return out ? [`# ${s === 'plan' ? 'Plan' : 'Build notes'} (background only)\n\n${clip(out, 8000, s)}`] : [];
+    }),
+    `# Commits\n\n${changes.commits || '(none)'}`,
+    `# Files changed\n\n${changes.stat}`,
+    `# Diff against ${card.baseBranch}\n\n${changes.diff ? clip(changes.diff, 80_000, 'diff') : '(too large to include; use the file list)'}`,
+  ].join('\n\n');
+  const prompt =
+    `Write the pull request title and description for ${key}.\n\n` +
+    'Reply with only the pull request, no preamble and no code fence:\n' +
+    `- First line: the title, starting with "${key}: ", under 72 characters, saying what the change does.\n` +
+    '- A blank line, then the description in GitHub markdown:\n' +
+    '  ## Summary: the problem from the ticket and how this change solves it, in 2 to 4 sentences.\n' +
+    '  ## Changes: the main changes, grouped by area, naming files or modules where it helps.\n' +
+    '  ## Notes for reviewers: risks, trade-offs or places to look closely. Leave it out if there are none.\n\n' +
+    'Write for the engineer reviewing the code, from the diff. The ticket, plan and build notes are background: ' +
+    'leave out how the work went, anything addressed to the developer, test and QA results, and anything not in the diff. ' +
+    "Don't invent details.\n\n" +
+    context;
+
+  const def = getStages().find((s) => s.id === 'review')!;
+  const model = card.overrides.review?.model || def.model;
+  const settings = getSettings();
+  const env: Record<string, string | undefined> = { ...process.env, CLAUDE_AGENT_SDK_CLIENT_APP: 'flowboard/0.1.0' };
+  if (settings.anthropicApiKey) env.ANTHROPIC_API_KEY = settings.anthropicApiKey;
+  const q = query({
+    prompt,
+    options: {
+      model, effort: 'low', tools: [], settingSources: [], cwd: card.worktreePath!, env, persistSession: false,
+      systemPrompt: 'You write clear, accurate pull request descriptions for code reviewers.',
+    },
+  });
+  let text = '';
+  for await (const msg of q) {
+    if (msg.type === 'rate_limit_event') recordRateLimit(msg.rate_limit_info);
+    if (msg.type !== 'result') continue;
+    recordRun(undefined, msg.modelUsage);
+    if (msg.subtype !== 'success') throw new Error(`Couldn't write the PR description (${msg.subtype}). Nothing was pushed.`);
+    text = msg.result.trim().replace(/^```(?:markdown|md)?\n([\s\S]*?)\n```$/, '$1');
+    appendLog(key, 'testing', {
+      ts: new Date().toISOString(), kind: 'system', text: `📝 Wrote the PR description from the ticket and the diff (${model} · $${msg.total_cost_usd.toFixed(2)})`,
+    });
+  }
+  const pr = splitPr(text, key);
+  if (!pr.body) throw new Error("Couldn't write the PR description: Claude's reply was empty. Nothing was pushed.");
+  fs.writeFileSync(saved, JSON.stringify({ head: changes.head, ...pr }, null, 2));
+  return pr;
+}
+
+const openingPr = new Set<string>();
+
+/**
+ * Pushes the branch and opens a draft PR. Review's output is the description; a ticket that skipped
+ * Review can open one once Testing passes, and Claude writes the description from the diff.
+ */
 export async function openPr(key: string): Promise<string> {
   const card = getCard(key);
   if (!card) throw new Error(`Unknown card ${key}`);
   if (active.has(key)) throw new Error(`${key} is running.`);
-  if (!card.worktreePath || !card.branch || !card.baseBranch) throw new Error('Run Build and Review first.');
-  const review = readOutput(key, 'review');
-  if (!review?.trim()) throw new Error('Run the Review stage first: its output becomes the PR description.');
+  if (openingPr.has(key)) throw new Error(`${key}'s PR is already being opened.`);
+  if (!card.worktreePath || !card.branch || !card.baseBranch) throw new Error('Run Build first: the PR is opened from its branch.');
+  const review = readOutput(key, 'review')?.trim();
+  const tested = card.runs.testing?.status === 'done' && card.runs.testing.verdict?.code === 'PASSED';
+  if (!review && !tested) throw new Error('Run Review (its output becomes the PR description), or pass Testing, first.');
 
-  const [firstLine, ...rest] = review.trim().split('\n');
-  let title = firstLine.replace(/^#+\s*/, '').replace(/^\*\*(.*)\*\*$/, '$1').trim();
-  if (!title.includes(key)) title = `${key}: ${title}`;
-  const body = `${rest.join('\n').trim()}\n\n---\nJira: ${card.ticket.url}\n\n_Opened from Flowboard._`;
-
-  await commitAll(card.worktreePath, `${key}: review fixes`);
-  if ((await commitsAhead(card.worktreePath, card.baseBranch)) === 0) throw new Error('The branch has no commits to open a PR with.');
-  const url = await openDraftPr({ cwd: card.worktreePath, branch: card.branch, base: card.baseBranch, title, body });
-  updateCard(key, (c) => {
-    c.prUrl = url;
-    c.prState = 'DRAFT';
-    c.cleanedUpAt = undefined;
-    c.cleanupNote = undefined;
-  });
-  appendLog(key, 'review', { ts: new Date().toISOString(), kind: 'result', text: `Draft PR opened: ${url}` });
-  return url;
+  openingPr.add(key);
+  try {
+    await commitAll(card.worktreePath, review ? `${key}: review fixes` : `${key}: ${card.ticket.summary}`);
+    if ((await commitsAhead(card.worktreePath, card.baseBranch)) === 0) throw new Error('The branch has no commits to open a PR with.');
+    const pr = review ? splitPr(review, key) : await writePrDescription(key, card);
+    const body = `${pr.body}\n\n---\nJira: ${card.ticket.url}\n\n_Opened from Flowboard._`;
+    const url = await openDraftPr({ cwd: card.worktreePath, branch: card.branch, base: card.baseBranch, title: pr.title, body });
+    updateCard(key, (c) => {
+      c.prUrl = url;
+      c.prState = 'DRAFT';
+      c.cleanedUpAt = undefined;
+      c.cleanupNote = undefined;
+    });
+    appendLog(key, tested ? 'testing' : 'review', { ts: new Date().toISOString(), kind: 'result', text: `Draft PR opened: ${url}` });
+    return url;
+  } finally {
+    openingPr.delete(key);
+  }
 }
 
 /** Back to To Do: removes the worktree (the branch is kept) and clears runs and outputs. */

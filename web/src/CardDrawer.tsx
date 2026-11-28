@@ -155,12 +155,16 @@ export function CardDrawer(props: {
                 {run ? `Re-run ${def.title}` : `Run ${def.title}`}
               </button>
             )}
-            {(stage === 'review' || (stage === 'testing' && run?.verdict?.code === 'PASSED')) && run?.status === 'done' && !card.prUrl && card.runs.review?.hasOutput && (
+            {run?.status === 'done' && !card.prUrl &&
+              (stage === 'review' ? card.runs.review?.hasOutput : stage === 'testing' && run.verdict?.code === 'PASSED') && (
               <button
                 className="btn"
                 onClick={() =>
                   act(async () => {
-                    if (!confirm(`Push ${card.branch} to origin and open a draft PR on GitHub?`)) return;
+                    const from = card.runs.review?.hasOutput
+                      ? 'The Review output is the PR description.'
+                      : 'There is no Review, so Claude first writes the PR description from the ticket and the diff, which takes a moment.';
+                    if (!confirm(`Push ${card.branch} to origin and open a draft PR on GitHub?\n\n${from} Uncommitted changes in the worktree are committed first.`)) return;
                     const { url } = await api.openPr(card.key);
                     notify(`Draft PR opened: ${url}`);
                   })
