@@ -1,6 +1,7 @@
 // Plain-language chat with Flowboard from Telegram: a small model (Haiku) with Flowboard's actions as tools.
 // Actions that can't be undone (stop an agent, push & open a PR) only ask for confirmation; the user
 // confirms with buttons, never the model.
+import crypto from 'node:crypto';
 import os from 'node:os';
 import { createSdkMcpServer, query, tool, type SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 import { z } from 'zod';
@@ -8,6 +9,7 @@ import { COLUMNS } from '../../shared/types.ts';
 import { startChatRun } from '../chat-runs.ts';
 import { toLogEvents } from '../runner.ts';
 import { getSettings } from '../store.ts';
+import { tagAgentProcess } from '../system-stats.ts';
 import { recordRateLimit, recordRun } from '../usage.ts';
 import * as A from './actions.ts';
 
@@ -115,6 +117,9 @@ export async function chat(text: string, ctx: ChatContext): Promise<string> {
   const run = startChatRun({ source: 'telegram', prompt: text, model: MODEL, effort: 'low' });
   let reply = '';
   let failed = false;
+  // A known session ID on the command line lets the System panel show this reply's CPU and memory.
+  const sessionTag = session.id ?? crypto.randomUUID();
+  const untag = tagAgentProcess(sessionTag, `chat:${run.id}`, 'Telegram reply');
   try {
     const q = query({
       prompt: input(),
@@ -128,6 +133,7 @@ export async function chat(text: string, ctx: ChatContext): Promise<string> {
         settingSources: [], // don't load the user's Claude Code settings, plugins or MCP servers here
         cwd,
         resume: session.id,
+        sessionId: session.id ? undefined : sessionTag,
         maxTurns: 10,
         abortController: run.abortController,
         env,
@@ -151,6 +157,8 @@ export async function chat(text: string, ctx: ChatContext): Promise<string> {
       run.finish('failed', (err as Error).message);
       throw err;
     }
+  } finally {
+    untag();
   }
   session.lastAt = Date.now();
   session.turns += 1;

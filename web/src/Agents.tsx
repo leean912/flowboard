@@ -6,10 +6,18 @@ import { isActiveStatus, STAGE_IDS } from '../../shared/types.ts';
 import { api, onResync, subscribe } from './api.ts';
 import { duration, modelLabel, StatusPill, YoloBadge } from './ui.tsx';
 import { QuestionPanel } from './Question.tsx';
+import { SystemPanel } from './SystemStats.tsx';
 
 const HEAD_HEIGHT = 38;
 const DEFAULT_HEIGHT = 220;
 const clampHeight = (h: number) => Math.max(HEAD_HEIGHT + 60, Math.min(h, window.innerHeight - 220));
+// The System panel on the right: narrow shows numbers, wide shows graphs; the agents get the rest.
+const STATS_DEFAULT = 260;
+const STATS_MIN = 200;
+const AGENTS_MIN = 320;
+/** Room kept clear on the right for the Telegram chat button. */
+const FAB_SPACE = 88;
+const clampStats = (w: number, reserve: number) => Math.max(STATS_MIN + reserve, Math.min(w, window.innerWidth - AGENTS_MIN));
 
 // Panel size is a per-browser convenience; storage may be unavailable (private mode), so never rely on it.
 function readPref(key: string): string | null {
@@ -120,6 +128,8 @@ export function AgentsDock(props: {
   cards: Card[];
   stages: StageDef[];
   yoloDefault: boolean;
+  /** The Telegram chat button sits over the bottom-right corner. */
+  fabSpace?: boolean;
   onOpenCard: (key: string) => void;
   notify: (m: string) => void;
 }) {
@@ -145,15 +155,58 @@ export function AgentsDock(props: {
   const [collapsed, setCollapsed] = useState(() => readPref('flowboard.dockCollapsed') === '1');
   const [height, setHeight] = useState(() => clampHeight(Number(readPref('flowboard.dockHeight')) || DEFAULT_HEIGHT));
   const drag = useRef<{ startY: number; startH: number } | null>(null);
+  const reserve = props.fabSpace ? FAB_SPACE : 0;
+  const [statsWidth, setStatsWidth] = useState(() => clampStats(Number(readPref('flowboard.statsWidth')) || STATS_DEFAULT + reserve, reserve));
+  const dragX = useRef<{ startX: number; startW: number } | null>(null);
   useTick(items.length > 0);
 
   useEffect(() => writePref('flowboard.dockHeight', String(Math.round(height))), [height]);
   useEffect(() => writePref('flowboard.dockCollapsed', collapsed ? '1' : '0'), [collapsed]);
+  useEffect(() => writePref('flowboard.statsWidth', String(Math.round(statsWidth))), [statsWidth]);
+  useEffect(() => setStatsWidth((w) => clampStats(w, reserve)), [reserve]);
   useEffect(() => {
-    const onResize = () => setHeight((h) => clampHeight(h));
+    const onResize = () => {
+      setHeight((h) => clampHeight(h));
+      setStatsWidth((w) => clampStats(w, reserve));
+    };
     window.addEventListener('resize', onResize);
     return () => window.removeEventListener('resize', onResize);
-  }, []);
+  }, [reserve]);
+
+  const statsResizer = (
+    <div
+      className="stats-resizer"
+      role="separator"
+      aria-orientation="vertical"
+      aria-label="Resize the System panel"
+      aria-valuenow={Math.round(statsWidth)}
+      tabIndex={0}
+      title="Drag to resize: narrow shows numbers, wide shows graphs · double-click to reset"
+      onPointerDown={(e) => {
+        e.preventDefault();
+        (e.target as HTMLElement).setPointerCapture(e.pointerId);
+        dragX.current = { startX: e.clientX, startW: statsWidth };
+        document.body.classList.add('resizing-x');
+      }}
+      onPointerMove={(e) => {
+        if (!dragX.current) return;
+        setStatsWidth(clampStats(dragX.current.startW + (dragX.current.startX - e.clientX), reserve));
+      }}
+      onPointerUp={(e) => {
+        dragX.current = null;
+        (e.target as HTMLElement).releasePointerCapture(e.pointerId);
+        document.body.classList.remove('resizing-x');
+      }}
+      onDoubleClick={() => setStatsWidth(clampStats(STATS_DEFAULT + reserve, reserve))}
+      onKeyDown={(e) => {
+        const step = e.shiftKey ? 80 : 24;
+        if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+          e.preventDefault();
+          setStatsWidth((w) => clampStats(w + (e.key === 'ArrowLeft' ? step : -step), reserve));
+        }
+      }}
+    />
+  );
 
   const resizer = (
     <div
@@ -233,67 +286,73 @@ export function AgentsDock(props: {
       {resizer}
       <section
         className={`dock ${collapsed ? 'collapsed' : ''}`}
-        aria-label="Running agents"
+        aria-label="Running agents and system stats"
         style={collapsed ? undefined : { height }}
       >
-        <button className="dock-head" onClick={() => setCollapsed(!collapsed)} aria-expanded={!collapsed}>
-          <span className="dock-title">
-            {working > paused && <span className="pulse" />}
-            Agents
-            <span className="count">{working}</span>
-          </span>
-          <span className="muted small">{working === 0 ? 'No agents running' : `${paused} paused`}</span>
-          <span className="spacer" />
-          <span className="muted small">{collapsed ? '▴ Show' : '▾ Hide'}</span>
-        </button>
-        {!collapsed && items.length === 0 && (
-          <div className="dock-empty muted small">
-            Drag a ticket into a stage to start an agent. It shows up here while it works, and so do replies to your Telegram messages.
-          </div>
-        )}
-        {!collapsed && items.length > 0 && (
-          <div className="dock-list">
-            {items.map((item) => {
-              if (item.kind === 'chat') {
-                const { run } = item;
-                const last = [...run.log].reverse().find((e) => e.kind !== 'tool_result' && e.kind !== 'user');
+        <div className="dock-main">
+          <button className="dock-head" onClick={() => setCollapsed(!collapsed)} aria-expanded={!collapsed}>
+            <span className="dock-title">
+              {working > paused && <span className="pulse" />}
+              Agents
+              <span className="count">{working}</span>
+            </span>
+            <span className="muted small">{working === 0 ? 'No agents running' : `${paused} paused`}</span>
+            <span className="spacer" />
+            <span className="muted small">{collapsed ? '▴ Show' : '▾ Hide'}</span>
+          </button>
+          {!collapsed && items.length === 0 && (
+            <div className="dock-empty muted small">
+              Drag a ticket into a stage to start an agent. It shows up here while it works, and so do replies to your Telegram messages.
+            </div>
+          )}
+          {!collapsed && items.length > 0 && (
+            <div className="dock-list">
+              {items.map((item) => {
+                if (item.kind === 'chat') {
+                  const { run } = item;
+                  const last = [...run.log].reverse().find((e) => e.kind !== 'tool_result' && e.kind !== 'user');
+                  return (
+                    <button key={item.id} className={`agent-tile chat ${run.status}`} onClick={() => setOpenChatId(run.id)}>
+                      <div className="agent-top">
+                        <span className="key">Telegram</span>
+                        <span className="chip">Chat reply</span>
+                        <StatusPill status={run.status} />
+                        <span className="spacer" />
+                        <span className="muted small mono">{duration(run.startedAt, run.endedAt)}</span>
+                      </div>
+                      <div className="agent-summary">“{run.prompt}”</div>
+                      <div className="agent-last mono">{last ? summarize(last) : 'Thinking…'}</div>
+                      <div className="muted small">{modelLabel(run.model)} · {run.effort}</div>
+                    </button>
+                  );
+                }
+                const { card, stage, id } = item;
+                const run = card.runs[stage]!;
                 return (
-                  <button key={item.id} className={`agent-tile chat ${run.status}`} onClick={() => setOpenChatId(run.id)}>
+                  <button key={id} className={`agent-tile ${run.status} ${run.question ? 'asking' : ''}`} onClick={() => setOpenId(id)}>
                     <div className="agent-top">
-                      <span className="key">Telegram</span>
-                      <span className="chip">Chat reply</span>
-                      <StatusPill status={run.status} />
+                      <span className="key">{card.key}</span>
+                      <span className="chip">{title(stage)}</span>
+                      <YoloBadge card={card} yoloDefault={props.yoloDefault} />
+                      <StatusPill status={run.status} asking={!!run.question} />
                       <span className="spacer" />
-                      <span className="muted small mono">{duration(run.startedAt, run.endedAt)}</span>
+                      <span className="muted small mono">{duration(run.startedAt)}</span>
                     </div>
-                    <div className="agent-summary">“{run.prompt}”</div>
-                    <div className="agent-last mono">{last ? summarize(last) : 'Thinking…'}</div>
+                    <div className="agent-summary">{card.ticket.summary}</div>
+                    <div className="agent-last mono">
+                      {run.question ? `❓ ${run.question.items.map((i) => i.question).join(' / ')}` : summarize(lastLine[id])}
+                    </div>
                     <div className="muted small">{modelLabel(run.model)} · {run.effort}</div>
                   </button>
                 );
-              }
-              const { card, stage, id } = item;
-              const run = card.runs[stage]!;
-              return (
-                <button key={id} className={`agent-tile ${run.status} ${run.question ? 'asking' : ''}`} onClick={() => setOpenId(id)}>
-                  <div className="agent-top">
-                    <span className="key">{card.key}</span>
-                    <span className="chip">{title(stage)}</span>
-                    <YoloBadge card={card} yoloDefault={props.yoloDefault} />
-                    <StatusPill status={run.status} asking={!!run.question} />
-                    <span className="spacer" />
-                    <span className="muted small mono">{duration(run.startedAt)}</span>
-                  </div>
-                  <div className="agent-summary">{card.ticket.summary}</div>
-                  <div className="agent-last mono">
-                    {run.question ? `❓ ${run.question.items.map((i) => i.question).join(' / ')}` : summarize(lastLine[id])}
-                  </div>
-                  <div className="muted small">{modelLabel(run.model)} · {run.effort}</div>
-                </button>
-              );
-            })}
-          </div>
-        )}
+              })}
+            </div>
+          )}
+        </div>
+        {statsResizer}
+        <div className="dock-side" style={{ width: statsWidth }}>
+          <SystemPanel collapsed={collapsed} onExpand={() => setCollapsed(false)} />
+        </div>
       </section>
 
       {openId && openCard && (

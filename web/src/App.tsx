@@ -161,7 +161,7 @@ export function App() {
             notify={notify}
             onOpenStageSettings={() => setView('stages')}
           />
-          <AgentsDock cards={Object.values(cards)} stages={stages} yoloDefault={yoloDefault} onOpenCard={setSelected} notify={notify} />
+          <AgentsDock cards={Object.values(cards)} stages={stages} yoloDefault={yoloDefault} fabSpace={chatOn} onOpenCard={setSelected} notify={notify} />
         </>
       )}
 

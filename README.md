@@ -172,6 +172,24 @@ Replies to your [Telegram](#telegram) messages appear here too, as **Telegram ·
 while they work and for 20 seconds after. Click one to see what it did (e.g.
 `move_ticket(ticket: 890, to: plan)`) or **Stop** it before it replies.
 
+### System panel
+
+To the right of the Agents bar, the **System** panel shows how hard your computer is working. Drag
+its left edge to resize it (the Agents bar gets the rest; double-click the edge to reset):
+
+- **Narrow:** numbers only. CPU, memory, GPU, network, swap, agents, free disk space, uptime and power.
+- **Wide:** a graph for each, over the last 5 minutes, 15 minutes or 1 hour. Hover a graph (or focus
+  it and use the arrow keys) to read any moment. There are also per-core bars, disk bars, and whether
+  macOS is slowing the CPU because of heat.
+- **Agents · CPU** and **Agents · memory** draw one line per running agent, such as `GET-953 Build`.
+  Each line counts the agent plus everything it starts (builds, tests, git), so you can see which
+  ticket is using the machine. 100% CPU means one core fully busy.
+
+Memory matches Activity Monitor's *Memory Used*: apps, wired and compressed memory. A warning
+appears only when macOS reports memory pressure. Readings are taken every 2 seconds and the last
+hour is kept in memory, so the graphs start empty after Flowboard restarts. GPU, network, swap,
+power and heat readings are macOS only. Elsewhere those show a dash.
+
 ### Telegram
 
 Chat with your board from your phone. In **Settings → Telegram**:

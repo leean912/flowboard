@@ -1,6 +1,6 @@
 import type {
   Card, ChatRun, Column, GhLoginState, HealthStatus, LogEvent, PublicSettings, RepoCandidates, StageEdit, StagesResponse, TelegramHistoryEntry, TelegramPublic, TicketDetail, UsageSummary, ServerEvent, SettingsPatch, SkillInfo, StageDef, StageId,
-  StageOverride,
+  StageOverride, StatsResponse,
 } from '../../shared/types.ts';
 
 async function req<T>(method: string, url: string, body?: unknown): Promise<T> {
@@ -57,6 +57,7 @@ export const api = {
   telegramRepair: () => req<TelegramPublic>('POST', '/api/telegram/repair'),
   telegramHistory: () => req<TelegramHistoryEntry[]>('GET', '/api/telegram/history'),
   chatRuns: () => req<ChatRun[]>('GET', '/api/chat-runs'),
+  stats: () => req<StatsResponse>('GET', '/api/stats'),
   stopChatRun: (id: string) => req('POST', `/api/chat-runs/${id}/stop`),
   clearTelegramHistory: () => req<{ ok: boolean }>('DELETE', '/api/telegram/history'),
   telegramTest: () => req<{ ok: boolean }>('POST', '/api/telegram/test').then(() => undefined),

@@ -24,6 +24,7 @@ import { checkPullRequests, cleanupNow, initCleanup } from './cleanup.ts';
 import { clearHistory, getHistory } from './telegram/history.ts';
 import { listChatRuns, stopChatRun } from './chat-runs.ts';
 import { setKeepAwake } from './keep-awake.ts';
+import { getStats, startSystemStats } from './system-stats.ts';
 import { connectTelegram, disconnectTelegram, initTelegram, repairTelegram, testTelegram } from './telegram/bot.ts';
 import { initPipeline, setCardYolo, settingsChanged, userMessage, userMove, userRun } from './pipeline.ts';
 
@@ -278,6 +279,8 @@ app.post('/api/chat-runs/:id/stop', (c) => {
   stopChatRun(c.req.param('id'));
   return c.json({ ok: true });
 });
+// This computer's CPU, memory, GPU, network and disks, plus each agent's share: the last hour, for the System panel.
+app.get('/api/stats', (c) => c.json(getStats()));
 app.delete('/api/telegram/history', (c) => {
   clearHistory();
   return c.json({ ok: true });
@@ -340,6 +343,7 @@ initPipeline();
 initCleanup();
 initTelegram();
 setKeepAwake(getSettings().keepAwake);
+startSystemStats();
 // Give a quick burst of restarts (e.g. saving several files under `npm run dev`) a moment to settle.
 setTimeout(() => resumeInterruptedRuns(interruptedAtStartup.splice(0)), 3000);
 

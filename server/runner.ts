@@ -1,4 +1,5 @@
 // Runs a workflow stage for a ticket with the Claude Agent SDK.
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { EventEmitter } from 'node:events';
 import path from 'node:path';
@@ -10,6 +11,7 @@ import { listInstalledPlugins, pluginsForSkills } from './skills.ts';
 import { recordAccount, recordRateLimit, recordRun } from './usage.ts';
 import { answerQuestion, askUser, pendingQuestion } from './questions.ts';
 import { imagesSection, prepareTicketImages, withImages, type PreparedImages } from './images.ts';
+import { tagAgentProcess } from './system-stats.ts';
 import {
   addKnownSkills, appendLog, imageModeOf, getCard, getSettings, getStages, readOutput, resetLog, runDir,
   updateCard, worktreeDir, writeOutput,
@@ -412,6 +414,7 @@ export function startStage(key: string, stage: StageId, followUp?: string, opts:
   }
 
   let finished: StageFinished | undefined;
+  let untag = () => {};
   void (async () => {
     let result: SDKResultMessage | undefined;
     try {
@@ -489,6 +492,9 @@ export function startStage(key: string, stage: StageId, followUp?: string, opts:
           ? followUpPrompt(followUp)
           : withImages(buildPrompt(ticket, stage, ov.extraInstructions, prepared), prepared),
       );
+      // A known session ID on the agent's command line lets the System panel credit its CPU and memory to this ticket.
+      const sessionTag = followUp ? prev!.sessionId : crypto.randomUUID();
+      untag = tagAgentProcess(sessionTag, `${key}:${stage}`, `${key} ${def.title}`);
       const q = query({
         prompt: input, // streaming input: lets the user send messages, pause and resume mid-run
         options: {
@@ -498,6 +504,7 @@ export function startStage(key: string, stage: StageId, followUp?: string, opts:
           effort,
           skills,
           resume: followUp ? prev!.sessionId : undefined,
+          sessionId: followUp ? undefined : sessionTag,
           abortController: abort,
           systemPrompt: { type: 'preset', preset: 'claude_code', append: instructions },
           tools: TOOLS[def.tools],
@@ -575,6 +582,7 @@ export function startStage(key: string, stage: StageId, followUp?: string, opts:
     } finally {
       input.close();
       active.delete(key);
+      untag();
       // After cleanup, so a listener can start the next stage right away.
       if (finished) setImmediate(() => runEvents.emit('finished', finished));
     }

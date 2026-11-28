@@ -363,7 +363,57 @@ export interface ChatRun {
   log: LogEvent[];
 }
 
+/** CPU and memory used by one agent: its Claude process plus everything it started (builds, tests…). */
+export interface AgentUsage {
+  /** `KEY:stage`, `chat:<id>` or `other`. Stable while the agent runs, so its line keeps its color. */
+  id: string;
+  label: string;
+  /** Percent of one core (200 = two cores busy), like Activity Monitor. */
+  cpu: number;
+  /** Bytes of RAM. */
+  mem: number;
+}
+
+/** One reading of this computer, taken every few seconds. Null where the OS doesn't tell us. */
+export interface StatsSample {
+  /** Epoch ms. */
+  t: number;
+  /** Percent of all cores together, 0–100. */
+  cpu: number;
+  /** Per core, 0–100. */
+  cores: number[];
+  /** Bytes. `used` counts what Activity Monitor calls Memory Used (app + wired + compressed). */
+  mem: { used: number; total: number };
+  /** macOS memory pressure: whether RAM is actually short. */
+  pressure: 'normal' | 'warning' | 'critical' | null;
+  swap: { used: number; total: number } | null;
+  /** Percent, 0–100. */
+  gpu: number | null;
+  /** Bytes per second over Wi-Fi and Ethernet. */
+  net: { down: number; up: number } | null;
+  agents: AgentUsage[];
+}
+
+/** Things that change slowly, refreshed every 30 seconds. */
+export interface SystemInfo {
+  chip: string;
+  cores: number;
+  /** Seconds since the computer started. */
+  uptime: number;
+  power: { source: 'ac' | 'battery'; battery?: number; charging?: boolean } | null;
+  /** Whether macOS is slowing the CPU down because of heat. */
+  throttle: { slowed: boolean; cpuLimit?: number } | null;
+  disks: { name: string; mount: string; total: number; free: number }[];
+}
+
+export interface StatsResponse {
+  intervalMs: number;
+  info: SystemInfo;
+  samples: StatsSample[];
+}
+
 export type ServerEvent =
+  | { type: 'stats'; sample: StatsSample; info?: SystemInfo }
   | { type: 'chatRun'; run: ChatRun }
   | { type: 'chatRunRemoved'; id: string }
   | { type: 'telegramMessage'; message: TelegramHistoryEntry }

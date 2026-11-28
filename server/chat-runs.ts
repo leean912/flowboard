@@ -16,6 +16,7 @@ interface Tracked {
 const runs = new Map<string, Tracked>();
 
 export interface ChatRunHandle {
+  readonly id: string;
   /** Pass to the SDK's query(); aborted when the user presses Stop. */
   abortController: AbortController;
   readonly stopped: boolean;
@@ -42,6 +43,7 @@ export function startChatRun(opts: { source: ChatRun['source']; prompt: string; 
   publish(run);
 
   return {
+    id: run.id,
     abortController: abort,
     get stopped() {
       return abort.signal.aborted;
