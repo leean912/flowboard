@@ -39,6 +39,53 @@ function YoloControl({ card, yoloDefault, notify }: { card: Card; yoloDefault: b
   );
 }
 
+/** Pushes new local commits (or an amended / rebased branch) to the card's open PR, after showing what will happen. */
+function PushButton({ card, disabled, notify }: { card: Card; disabled: boolean; notify: (m: string) => void }) {
+  const [busy, setBusy] = useState<'checking' | 'pushing' | null>(null);
+  const push = async () => {
+    setBusy('checking');
+    try {
+      const p = await api.previewPush(card.key);
+      if (!p.uncommitted.length && !p.ahead.length && !p.replaced.length) {
+        notify('Nothing new to push: the PR already has the latest commit.');
+        return;
+      }
+      const list = (items: string[], max = 8) =>
+        items.slice(0, max).map((i) => `  • ${i}`).join('\n') + (items.length > max ? `\n  … and ${items.length - max} more` : '');
+      const n = (k: number, what: string) => `${k} ${what}${k === 1 ? '' : 's'}`;
+      const parts: string[] = [];
+      if (p.uncommitted.length) {
+        parts.push(`First commits ${n(p.uncommitted.length, 'uncommitted file')}, with a message Claude writes from the changes:\n${list(p.uncommitted)}`);
+      }
+      if (p.ahead.length) parts.push(`Adds ${n(p.ahead.length, 'commit')}:\n${list(p.ahead)}`);
+      if (p.replaced.length) {
+        parts.push(
+          `⚠️ Replaces ${n(p.replaced.length, 'commit')} on GitHub that your local branch no longer has, as after an amend or rebase. ` +
+            `This is a force-push:\n${list(p.replaced)}`,
+        );
+      }
+      if (!confirm(`Push ${p.branch} to its PR?\n\n${parts.join('\n\n')}`)) return;
+      setBusy('pushing');
+      const { result } = await api.push(card.key, p.remote);
+      notify(result);
+    } catch (err) {
+      notify((err as Error).message);
+    } finally {
+      setBusy(null);
+    }
+  };
+  return (
+    <button
+      className="btn sm"
+      disabled={disabled || !!busy}
+      title="Push new commits on this ticket's branch (including an amended commit) to its PR"
+      onClick={push}
+    >
+      {busy === 'checking' ? 'Checking…' : busy === 'pushing' ? 'Pushing…' : '⬆ Push to PR'}
+    </button>
+  );
+}
+
 export function CardDrawer(props: {
   card: Card;
   stages: StageDef[];
@@ -83,6 +130,9 @@ export function CardDrawer(props: {
             {card.branch && <span className="chip mono" title={card.worktreePath}>⎇ {card.branch}</span>}
             {totalCost(card) > 0 && <span className="chip mono" title={COST_HINT}>~${totalCost(card).toFixed(2)} est. total</span>}
             {card.prUrl && <PrChip card={card} />}
+            {card.prUrl && card.prState !== 'MERGED' && card.prState !== 'CLOSED' && card.worktreePath && (
+              <PushButton card={card} disabled={anyRunning} notify={notify} />
+            )}
             {card.cleanedUpAt && <span className="chip" title={new Date(card.cleanedUpAt).toLocaleString()}>🧹 Cleaned up</span>}
           </div>
           {card.prState === 'MERGED' && !card.cleanedUpAt && (
@@ -304,12 +354,13 @@ function StageOutput({ card, stage, notify }: { card: Card; stage: StageId; noti
       setOutput(d.output);
       setLog(d.log);
     }).catch((err: Error) => notify(err.message));
-    if (run.status === 'done') setTab('output');
+    // A follow-up that was only answered keeps the Activity tab open, where the answer is.
+    if (run.status === 'done') setTab(run.replyOnly ? 'log' : 'output');
     if (isActiveStatus(run.status)) setTab('log');
     return () => {
       live = false;
     };
-  }, [card.key, stage, run.status, run.startedAt, notify]);
+  }, [card.key, stage, run.status, run.startedAt, run.replyOnly, notify]);
 
   useEffect(
     () =>
@@ -402,7 +453,7 @@ function StageOutput({ card, stage, notify }: { card: Card; stage: StageId; noti
             rows={2}
             value={followUp}
             onChange={(e) => setFollowUp(e.target.value)}
-            placeholder={active ? 'Message the agent while it works, e.g. “Skip the docs, focus on the API”' : 'Ask for changes, e.g. “Drop approach 2 and go deeper on caching”'}
+            placeholder={active ? 'Message the agent while it works, e.g. “Skip the docs, focus on the API”' : 'Ask for changes or ask a question, e.g. “Drop approach 2 and go deeper on caching”'}
             onKeyDown={(e) => {
               if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) (e.currentTarget.form as HTMLFormElement).requestSubmit();
             }}

@@ -75,6 +75,14 @@ function buildTools(ctx: ChatContext) {
         await ctx.confirm(`Push ${card.branch ?? 'the branch'} and open a draft PR for ${card.key}?`, () => A.openPullRequest(card.key));
         return `Asked the user to confirm opening the PR for ${card.key} with buttons. Nothing has happened yet.`;
       })()),
+    tool('push_to_pr', "Ask the user to confirm pushing a ticket's new commits (for example an amended commit) to its open PR. Nothing happens until they press ✅.",
+      { ticket: z.string().describe(ticketDesc) },
+      async ({ ticket }) => safe(async () => {
+        const card = A.resolveTicket(ticket);
+        const push = await A.preparePush(card.key);
+        await ctx.confirm(push.question, push.run);
+        return `Asked the user to confirm the push to ${card.key}'s PR with buttons. Nothing has happened yet.`;
+      })()),
     tool('stage_output', "Read a ticket's stage output (brainstorm, plan, build report, PR description, test report). Latest stage if none given.",
       { ticket: z.string().describe(ticketDesc), stage: columnEnum.optional() },
       async ({ ticket, stage }) => safe(() => A.stageOutput(ticket, stage, 6000))()),
@@ -89,7 +97,7 @@ function systemPrompt(): string {
     'through the stages To Do → Brainstorm → Plan → Build → Review → Testing → Done.',
     `Stages and their default models: ${A.stageNames()}. Jira project keys: ${A.projectKeys().join(', ') || 'unknown'}.`,
     'Use the tools to answer and to act. Do what the user asks directly; don\'t ask for confirmation yourself: the tools that need it',
-    '(stop_agent, open_pull_request) send the user buttons. A bare number like "890" means the ticket with that number.',
+    '(stop_agent, open_pull_request, push_to_pr) send the user buttons. A bare number like "890" means the ticket with that number.',
     'If a tool returns an error, say what went wrong in one line.',
     'Be brief: after an action, confirm what happened in one or two lines, without commentary on earlier results.',
     'Reply in plain text for a phone screen: short, no markdown headings or tables, no ** bold. Simple "•" lists are fine.',

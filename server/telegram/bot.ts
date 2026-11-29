@@ -7,7 +7,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { StageId, TelegramPublic } from '../../shared/types.ts';
+import type { Card, StageId, TelegramPublic } from '../../shared/types.ts';
 import { DATA_DIR, getCard, getSettings, readOutput, saveTelegram, telegramPublic } from '../store.ts';
 import { isRunning, runEvents, type StageFinished } from '../runner.ts';
 import { userRun, yoloOn } from '../pipeline.ts';
@@ -347,8 +347,12 @@ function nextStepButtons(key: string, stage: StageId): Keyboard {
   const nextCol = A.nextColumn(stage);
   if (nextCol && A.isStage(nextCol)) rows.push([{ text: `▶ Move to ${A.columnTitle(nextCol)}`, callback_data: `mv|${key}|${nextCol}` }]);
   if ((stage === 'review' || stage === 'testing') && !card.prUrl) rows.push([{ text: '🚀 Push & open draft PR', callback_data: `pr|${key}` }]);
+  if (prOpen(card)) rows.push(pushRow(key));
   return rows;
 }
+
+const prOpen = (card: Card) => !!card.prUrl && card.prState !== 'MERGED' && card.prState !== 'CLOSED';
+const pushRow = (key: string) => [{ text: '⬆ Push to PR', callback_data: `pp|${key}` }];
 
 async function askConfirm(question: string, run: () => Promise<string> | string) {
   const id = crypto.randomBytes(4).toString('hex');
@@ -433,6 +437,12 @@ async function onCallback(q: TgCallbackQuery) {
         const card = getCard(a);
         return askConfirm(`Push ${card?.branch ?? 'the branch'} and open a draft PR for ${a}?`, () => A.openPullRequest(a));
       }
+      case 'pp': {
+        // Check what the push would do first (it fetches from GitHub), then ask; errors such as "nothing to push" go to the catch below.
+        const push = await A.preparePush(a);
+        await api.answerCallback(q.id);
+        return askConfirm(push.question, push.run);
+      }
       default:
         return void api.answerCallback(q.id);
     }
@@ -463,6 +473,15 @@ async function onStageFinished(ev: StageFinished) {
     if (!t.notify.failures) return;
     return send(`❌ ${head} failed\n${summary}\n\n${h(ev.error ?? 'Unknown error')}`, {
       html: true, thread, keyboard: [[{ text: `▶ Re-run ${title}`, callback_data: `rr|${ev.key}|${ev.stage}` }]],
+    });
+  }
+
+  // A follow-up that was only answered: send the answer, not the unchanged output.
+  if (ev.reply !== undefined) {
+    if (!t.notify.stageDone) return;
+    return send(`💬 ${head}\n${summary}\n\n${h(snippet(ev.reply, 3500))}`, {
+      html: true, thread,
+      keyboard: [...(prOpen(card) && !isRunning(ev.key) ? [pushRow(ev.key)] : []), [{ text: '📄 Full output', callback_data: `out|${ev.key}|${ev.stage}` }]],
     });
   }
 

@@ -102,11 +102,21 @@ If a stage fails, the card drawer shows why. See [Troubleshooting](#troubleshoot
   first message; Build, Review and Testing get them as files to open when needed. Change this per stage in the
   **Stages** tab. Up to 8 PNG, JPEG, GIF or WebP images under ~3.7 MB are shown directly.
 - **Follow-ups.** When a stage finishes, ask for changes from the drawer; the agent continues the same
-  session and replaces the output.
+  session and replaces the output. Ask a question instead (or for something that stage can't do, like
+  pushing) and it just answers in **Activity**: the output and its status stay as they were.
 - **Build** creates branch `<prefix><KEY>-<summary-slug>` from your base branch (auto-detected from
-  `origin`) in a worktree. Anything left uncommitted is committed at the end.
+  `origin`) in a worktree. Anything left uncommitted is committed at the end, with a message Claude
+  writes from the changes (the ticket title if that fails).
 - **Review** diffs the branch against the base, fixes small issues and writes the PR description.
   **Push & open draft PR** pushes the branch and runs `gh pr create --draft`.
+- **⬆ Push to PR.** Once the PR is open, this button in the card drawer pushes new commits to it, for
+  example a Build follow-up's fix or an amended commit message. It shows what it will push first.
+  After an amend or rebase it lists the commits it replaces on GitHub and force-pushes with a lease,
+  so it fails instead of overwriting anything pushed since you looked. Agents still never push.
+  In Telegram, stage messages get a **⬆ Push to PR** button while the PR is open.
+- **Changing a commit message.** Ask any stage's chat, Testing included ("make the commit message
+  describe the fix"). The agent rewords the branch's last commit and nothing else: the code and any
+  uncommitted changes stay out of it. Then click **⬆ Push to PR**.
 - **Testing** is a QA pass on the running app, not unit tests (Build runs those). The agent follows
   your testing skills and instructions, for example a skill that drives **Maestro** on an emulator or a
   real device, or **Playwright** in a browser, and tests each acceptance criterion the way a user would.
@@ -219,8 +229,8 @@ Then ask in plain language ("what are my todo tasks?", "drag 890 to brainstorm",
 agents", "tell 890 to skip the docs") or use commands: `/todo /agents /board /move 890 plan /ticket 890
 /pause 890 /resume 890 /stop 890 /usage /new`. Plain-language messages are handled by a small agent
 (Haiku 5.5, with Flowboard's actions as its only tools; no files or shell), so each uses a little of your
-Claude access and shows in the **Agents** bar while it answers; commands use none. Stopping an agent and opening a PR always ask you to
-confirm with buttons.
+Claude access and shows in the **Agents** bar while it answers; commands use none. Stopping an agent, opening a PR and
+pushing to it ("push 938's new commits") always ask you to confirm with buttons.
 
 Notifications (each can be turned off): a stage finished (with **▶ Move to next stage**), an agent asks
 a question (tap an option or reply), a stage failed, YOLO stopped or finished, a PR was merged, plan

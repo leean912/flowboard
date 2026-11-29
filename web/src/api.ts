@@ -1,5 +1,5 @@
 import type {
-  Card, ChatRun, Column, GhLoginState, HealthStatus, LogEvent, PublicSettings, RepoCandidates, StageEdit, StagesResponse, TelegramHistoryEntry, TelegramPublic, TicketDetail, UsageSummary, ServerEvent, SettingsPatch, SkillInfo, StageDef, StageId,
+  Card, ChatRun, Column, GhLoginState, HealthStatus, LogEvent, PublicSettings, PushPreview, RepoCandidates, StageEdit, StagesResponse, TelegramHistoryEntry, TelegramPublic, TicketDetail, UsageSummary, ServerEvent, SettingsPatch, SkillInfo, StageDef, StageId,
   StageOverride, StatsResponse,
 } from '../../shared/types.ts';
 
@@ -31,6 +31,8 @@ export const api = {
   stage: (key: string, stage: StageId) => req<{ output: string | null; log: LogEvent[] }>('GET', `/api/cards/${key}/stages/${stage}`),
   saveOutput: (key: string, stage: StageId, output: string) => req('PUT', `/api/cards/${key}/stages/${stage}/output`, { output }),
   openPr: (key: string) => req<{ url: string }>('POST', `/api/cards/${key}/pr`),
+  previewPush: (key: string) => req<PushPreview>('GET', `/api/cards/${key}/push`),
+  push: (key: string, remote: string | null) => req<{ result: string }>('POST', `/api/cards/${key}/push`, { remote }),
   cleanup: (key: string) => req<{ result: string }>('POST', `/api/cards/${key}/cleanup`),
   reset: (key: string) => req('POST', `/api/cards/${key}/reset`),
   ticket: (key: string) => req<TicketDetail>('GET', `/api/cards/${key}/ticket`),

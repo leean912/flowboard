@@ -91,6 +91,22 @@ export interface StageRun {
   question?: PendingQuestion;
   /** The agent's closing STATUS line, e.g. { code: 'NEEDS_INPUT', detail: 'Which API version?' }. */
   verdict?: Verdict;
+  /** The last follow-up was answered without changing the output or verdict (a question, or something the stage can't do). */
+  replyOnly?: boolean;
+}
+
+/** What "Push to PR" would do, shown to the user before they confirm. */
+export interface PushPreview {
+  branch: string;
+  prUrl: string;
+  /** Files that get committed first. */
+  uncommitted: string[];
+  /** Commits the push adds ("abc1234 subject"), newest first. */
+  ahead: string[];
+  /** Commits on GitHub the local branch no longer has (after an amend or rebase): the push replaces them. */
+  replaced: string[];
+  /** GitHub's copy of the branch when checked; pass it back to push, so nothing unseen gets overwritten. */
+  remote: string | null;
 }
 
 export interface QuestionItem {

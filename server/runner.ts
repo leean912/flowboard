@@ -3,8 +3,11 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { EventEmitter } from 'node:events';
 import path from 'node:path';
-import { query, type CanUseTool, type Query, type SDKMessage, type SDKResultMessage, type SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
-import type { Card, Column, LogEvent, RunStatus, StageId, Ticket, TicketDetail, ToolPolicy, Verdict, VerdictCode } from '../shared/types.ts';
+import {
+  createSdkMcpServer, query, tool, type CanUseTool, type Query, type SDKMessage, type SDKResultMessage, type SDKUserMessage,
+} from '@anthropic-ai/claude-agent-sdk';
+import { z } from 'zod';
+import type { Card, Column, LogEvent, PushPreview, RunStatus, StageId, Ticket, TicketDetail, ToolPolicy, Verdict, VerdictCode } from '../shared/types.ts';
 import { isActiveStatus, STAGE_IDS } from '../shared/types.ts';
 import { getTicketDetail } from './jira.ts';
 import { listInstalledPlugins, pluginsForSkills } from './skills.ts';
@@ -17,7 +20,8 @@ import {
   updateCard, worktreeDir, writeOutput,
 } from './store.ts';
 import {
-  branchChanges, branchName, commitAll, commitsAhead, detectBaseBranch, ensureWorktree, isGitRepo, openDraftPr, removeWorktree, uncommittedFiles,
+  branchChanges, branchName, commitAll, commitsAhead, comparePushed, detectBaseBranch, ensureWorktree, isGitRepo, openDraftPr, pushBranch,
+  removeWorktree, rewordLastCommit, uncommittedFiles,
 } from './git.ts';
 
 /** Feeds user messages into a running session (Agent SDK streaming input mode). */
@@ -133,13 +137,23 @@ function makePolicy(policy: ToolPolicy, cwd: string, who: { key: string; stage: 
           : { behavior: 'deny', message: 'This stage is read-only: only read-only shell commands (git log/diff/show, ls, cat, grep, find...) are allowed. Do not modify anything.' };
       }
       if (who.stage === 'testing' && CHANGES_BRANCH.test(command)) {
-        return { behavior: 'deny', message: 'The Testing stage checks the branch without changing it: committing and rewriting history are blocked. Report what fails instead of fixing it.' };
+        return {
+          behavior: 'deny',
+          message: 'The Testing stage checks the branch without changing it: committing and rewriting history are blocked. Report what fails instead of fixing it. ' +
+            `If the user asks to change the last commit's message, use the ${REWORD_TOOL} tool, which is allowed here. ` +
+            'For other changes to commits, tell them to ask in the Build tab.',
+        };
       }
       const bad = DANGEROUS.find((re) => re.test(command));
       return bad
-        ? { behavior: 'deny', message: `Blocked by Flowboard policy (${bad.source}). Pushing and opening PRs happen in a later step that the user triggers.` }
+        ? {
+            behavior: 'deny',
+            message: `Blocked by Flowboard policy (${bad.source}). Agents never push: the user does, with Flowboard's ` +
+              '"Push & open draft PR" button, and once the PR is open, its "Push to PR" button.',
+          }
         : { behavior: 'allow', updatedInput: input };
     }
+    if (toolName === `mcp__flowboard__${REWORD_TOOL}`) return { behavior: 'allow', updatedInput: input }; // only offered to edit stages
     if (toolName === 'Edit' || toolName === 'Write') {
       if (policy === 'read-only') return { behavior: 'deny', message: 'This stage is read-only. Do not modify files.' };
       const file = String(input.file_path ?? '');
@@ -151,6 +165,47 @@ function makePolicy(policy: ToolPolicy, cwd: string, who: { key: string; stage: 
   };
 }
 
+// ---------- Flowboard's own tools for stage agents ----------
+const REWORD_TOOL = 'reword_last_commit';
+
+const isPrOpen = (card: Card) => !!card.prUrl && card.prState !== 'MERGED' && card.prState !== 'CLOSED';
+
+/** Tools Flowboard carries out itself, offered to the stages that work in the ticket's worktree. */
+function flowboardTools(key: string, stage: StageId) {
+  return createSdkMcpServer({
+    name: 'flowboard',
+    version: '0.1.0',
+    tools: [
+      tool(
+        REWORD_TOOL,
+        "Change the message of the ticket branch's last commit, when the user asks for it. Only the message changes: the code, and any " +
+          'staged or unstaged changes, stay out of the commit. Allowed in every stage, including Testing. It does not push: when the PR ' +
+          'is open, tell the user to click "⬆ Push to PR" in the card drawer, which shows that the old commit gets replaced and force-pushes safely.',
+        { message: z.string().min(1).describe('The whole new commit message: the subject line, then a blank line and the body') },
+        async ({ message }) => {
+          try {
+            const card = getCard(key)!;
+            if (!card.worktreePath || !card.branch || !card.baseBranch) throw new Error('This ticket has no branch yet: run Build first.');
+            const { from, to } = await rewordLastCommit(card.worktreePath, card.branch, card.baseBranch, message);
+            const subject = message.trim().split('\n')[0];
+            const open = isPrOpen(card);
+            appendLog(key, stage, {
+              ts: new Date().toISOString(), kind: 'system',
+              text: `✏️ Reworded the last commit (${from} → ${to}): ${subject}${open ? '. Click ⬆ Push to PR to update the PR.' : ''}`,
+            });
+            const next = open
+              ? 'The PR on GitHub still has the old commit until the user clicks "⬆ Push to PR" in the card drawer: tell them that.'
+              : 'Nothing was pushed.';
+            return { content: [{ type: 'text' as const, text: `Done: the last commit is now ${to} ("${subject}"), replacing ${from}. ${next}` }] };
+          } catch (err) {
+            return { content: [{ type: 'text' as const, text: `Error: ${(err as Error).message}` }], isError: true };
+          }
+        },
+      ),
+    ],
+  });
+}
+
 // ---------- prompts ----------
 const STAGE_TITLES: Record<StageId, string> = {
   brainstorm: 'Brainstorm (output of the brainstorm stage)',
@@ -158,6 +213,10 @@ const STAGE_TITLES: Record<StageId, string> = {
   build: 'Build report (output of the build stage)',
   review: 'Review',
   testing: 'Test report (output of the testing stage)',
+};
+
+const OUTPUT_NAMES: Record<StageId, string> = {
+  brainstorm: 'brainstorm', plan: 'plan', build: 'build report', review: 'PR description', testing: 'test report',
 };
 
 export function buildPrompt(ticket: TicketDetail, stage: StageId, extra?: string, images?: PreparedImages): string {
@@ -212,8 +271,39 @@ export function buildPrompt(ticket: TicketDetail, stage: StageId, extra?: string
   return parts.join('\n\n');
 }
 
-function followUpPrompt(text: string): string {
-  return `${text}\n\n(When you are done, reply with the complete, updated final output for this stage. It replaces the previous output, so include everything, not just the changes.)`;
+/** The last line of a follow-up answer that leaves the stage's saved output and verdict as they were. */
+const KEEP_OUTPUT = 'OUTPUT: UNCHANGED';
+const KEEP_OUTPUT_LINE = /^\s*[`*_]*OUTPUT:\s*UNCHANGED[`*_]*\s*$/;
+
+/**
+ * `canReply`: the stage already has an output that the message may not need to change. Then a question
+ * (or a request the stage can't carry out) gets a short answer instead of the whole output again.
+ */
+function followUpPrompt(text: string, canReply: boolean, card: Card, canReword: boolean): string {
+  const full = 'reply with the complete, updated final output for this stage. It replaces the previous output, so include everything, not just the changes.';
+  const pr = (isPrOpen(card)
+    ? ` This ticket's pull request is open (${card.prUrl}). You can't push: the user pushes new commits to it, an amended commit included, ` +
+      'with the "⬆ Push to PR" button in the card drawer.'
+    : '') +
+    (canReword ? ` To change the last commit's message, use the ${REWORD_TOOL} tool: it's allowed in this stage.` : '');
+  if (!canReply) return `${text}\n\n(When you are done, ${full}${pr})`;
+  return (
+    `${text}\n\n(If this message asks you to change or redo this stage's work, ${full} ` +
+    "If it only asks a question, or asks for something you can't or shouldn't do in this stage, answer it in a few lines instead: " +
+    `don't repeat the output, and make the last line of your reply exactly ${KEEP_OUTPUT} instead of the STATUS line. ` +
+    `The saved output and its status then stay as they are.${pr})`
+  );
+}
+
+/** A follow-up answer that ends with OUTPUT: UNCHANGED, without that line (and any STATUS line); undefined otherwise. */
+function replyOnly(text: string): string | undefined {
+  const lines = text.trimEnd().split('\n');
+  for (let i = lines.length - 1; i >= Math.max(0, lines.length - 4); i--) {
+    if (!KEEP_OUTPUT_LINE.test(lines[i])) continue;
+    lines.splice(i, 1);
+    return extractVerdict(lines.join('\n')).output.trim();
+  }
+  return undefined;
 }
 
 function fill(template: string, vars: Record<string, string>): string {
@@ -277,7 +367,8 @@ export function toLogEvents(msg: SDKMessage, cwd: string): LogEvent[] {
   if (msg.type === 'assistant' && !msg.parent_tool_use_id) {
     const out: LogEvent[] = [];
     for (const block of msg.message.content) {
-      if (block.type === 'text' && block.text.trim()) out.push({ ts, kind: 'text', text: block.text });
+      const text = block.type === 'text' ? block.text.split('\n').filter((l) => !KEEP_OUTPUT_LINE.test(l)).join('\n') : '';
+      if (text.trim()) out.push({ ts, kind: 'text', text });
       if (block.type === 'tool_use') {
         out.push({ ts, kind: 'tool', text: describeTool(block.name, block.input as Record<string, unknown>, cwd) });
       }
@@ -353,6 +444,8 @@ export interface StageFinished {
   /** Estimated cost added by this run (follow-ups report cumulative session cost, so this is the difference). */
   costDelta: number;
   followUp: boolean;
+  /** A follow-up answered without changing the output: the answer. The verdict is the earlier one. */
+  reply?: string;
 }
 
 /** Emits 'finished' (StageFinished) after every stage run ends: done, failed or stopped. */
@@ -395,6 +488,8 @@ export function startStage(key: string, stage: StageId, followUp?: string, opts:
   }
 
   const startingOver = !followUp && !opts.continueRun;
+  // A message about a finished stage may only need an answer; a resumed or unfinished run must still produce its output.
+  const canReply = !!followUp && !opts.continueRun && !!prev?.hasOutput && prev.status === 'done';
   // Starting work again after the ticket's PR was merged or closed (e.g. the Jira ticket was reopened):
   // forget that PR so "Push & open draft PR" is offered again after Review. Open PRs are kept.
   const oldPr = startingOver && card.prUrl && (card.prState === 'MERGED' || card.prState === 'CLOSED')
@@ -513,7 +608,7 @@ export function startStage(key: string, stage: StageId, followUp?: string, opts:
       }
       input.push(
         followUp
-          ? followUpPrompt(followUp)
+          ? followUpPrompt(followUp, canReply, getCard(key)!, def.tools === 'edit')
           : withImages(buildPrompt(ticket, stage, ov.extraInstructions, prepared), prepared),
       );
       // A known session ID on the agent's command line lets the System panel credit its CPU and memory to this ticket.
@@ -535,6 +630,7 @@ export function startStage(key: string, stage: StageId, followUp?: string, opts:
           disallowedTools: DENY_RULES,
           permissionMode: 'default',
           canUseTool: makePolicy(def.tools, cwd, { key, stage }, testFiles ? [testFiles] : []),
+          mcpServers: def.tools === 'edit' ? { flowboard: flowboardTools(key, stage) } : undefined,
           plugins,
           additionalDirectories: [prepared.dir, testFiles].filter((d): d is string => !!d),
           env,
@@ -572,11 +668,21 @@ export function startStage(key: string, stage: StageId, followUp?: string, opts:
         throw new Error(`Agent run ended with ${result.subtype}${detail ? `: ${detail}` : ''}`);
       }
 
-      const { output, verdict } = extractVerdict(result.result);
-      writeOutput(key, stage, output);
-      if (verdict) log('system', `Status: ${verdict.code}${verdict.detail ? ` · ${verdict.detail}` : ''}`);
-      if (stage === 'build' && (await commitAll(cwd, `${key}: ${ticket.summary}`))) {
-        log('system', 'Committed changes the agent left uncommitted.');
+      const reply = canReply ? replyOnly(result.result) : undefined;
+      let verdict = prev?.verdict;
+      if (reply === undefined) {
+        const extracted = extractVerdict(result.result);
+        verdict = extracted.verdict;
+        writeOutput(key, stage, extracted.output);
+        if (verdict) log('system', `Status: ${verdict.code}${verdict.detail ? ` · ${verdict.detail}` : ''}`);
+      } else {
+        log('system', `💬 Answered without changing the ${OUTPUT_NAMES[stage]}${verdict ? ` or its status (${verdict.code})` : ''}.`);
+      }
+      if (stage === 'build') {
+        const committed = await commitLeftovers(key, cwd, {
+          stage, model: stageModel(getCard(key)!, 'build'), summary: ticket.summary, notes: readOutput(key, 'build') ?? '',
+        });
+        if (committed) log('system', 'Committed changes the agent left uncommitted.');
       }
       if (stage === 'testing') {
         const left = await uncommittedFiles(cwd);
@@ -589,11 +695,11 @@ export function startStage(key: string, stage: StageId, followUp?: string, opts:
       updateCard(key, (card) => {
         Object.assign(card.runs[stage]!, {
           status: 'done', endedAt: new Date().toISOString(), costUsd: result!.total_cost_usd, turns: result!.num_turns,
-          hasOutput: true, error: undefined, verdict,
+          hasOutput: true, error: undefined, verdict, replyOnly: reply !== undefined || undefined,
         });
       });
       finished = {
-        key, stage, status: 'done', verdict, followUp: !!followUp,
+        key, stage, status: 'done', verdict, followUp: !!followUp, reply,
         costDelta: result.total_cost_usd - (followUp ? prev?.costUsd ?? 0 : 0),
       };
     } catch (err) {
@@ -722,6 +828,70 @@ function splitPr(text: string, key: string): { title: string; body: string } {
 const clip = (text: string, max: number, what: string) =>
   text.length > max ? `${text.slice(0, max)}\n… (${what} cut off here: ${text.length - max} more characters)` : text;
 
+const stageModel = (card: Card, stage: StageId) => card.overrides[stage]?.model || getStages().find((s) => s.id === stage)!.model;
+
+/** One quick Claude call without tools, at low effort: for writing a PR description or a commit message. */
+async function writeWithClaude(opts: { prompt: string; system: string; model: string; cwd: string }): Promise<{ text: string; costUsd: number }> {
+  const settings = getSettings();
+  const env: Record<string, string | undefined> = { ...process.env, CLAUDE_AGENT_SDK_CLIENT_APP: 'flowboard/0.1.0' };
+  if (settings.anthropicApiKey) env.ANTHROPIC_API_KEY = settings.anthropicApiKey;
+  const q = query({
+    prompt: opts.prompt,
+    options: {
+      model: opts.model, effort: 'low', tools: [], settingSources: [], cwd: opts.cwd, env, persistSession: false, systemPrompt: opts.system,
+    },
+  });
+  let written: { text: string; costUsd: number } | undefined;
+  for await (const msg of q) {
+    if (msg.type === 'rate_limit_event') recordRateLimit(msg.rate_limit_info);
+    if (msg.type !== 'result') continue;
+    recordRun(undefined, msg.modelUsage);
+    if (msg.subtype !== 'success') throw new Error(msg.subtype);
+    written = { text: msg.result.trim().replace(/^```[a-z]*\n([\s\S]*?)\n```$/, '$1').trim(), costUsd: msg.total_cost_usd };
+  }
+  if (!written?.text) throw new Error("Claude's reply was empty");
+  return written;
+}
+
+/**
+ * Commits what an agent left uncommitted, with a message Claude writes from the changes (the stage's model).
+ * Falls back to the ticket title if that fails, so the work is never left uncommitted. True if it committed.
+ */
+async function commitLeftovers(
+  key: string,
+  cwd: string,
+  opts: { stage: StageId; model: string; summary: string; notes?: string },
+): Promise<boolean> {
+  const fallback = `${key}: ${opts.summary}`;
+  return commitAll(cwd, async ({ stat, diff }) => {
+    const prompt =
+      `Write the git commit message for these changes to ${key} ("${opts.summary}").\n\n` +
+      'Reply with only the commit message, no preamble and no code fence:\n' +
+      `- First line: "${key}: " and then what the change does, in the imperative ("Fix…", "Add…"), under 72 characters in total.\n` +
+      '- Then a blank line and a short body, wrapped at 72 characters: what changed and why. Leave the body out for a trivial change.\n' +
+      'If the notes suggest a commit message that fits these changes, use it. Describe the change itself, from the diff: ' +
+      "not how the work went and not test results. Don't invent details.\n\n" +
+      (opts.notes?.trim() ? `# Notes (background only)\n\n${clip(opts.notes.trim(), 6000, 'notes')}\n\n` : '') +
+      `# Files changed\n\n${stat}\n\n` +
+      `# Diff\n\n${diff ? clip(diff, 60_000, 'diff') : '(too large to include; use the file list)'}`;
+    try {
+      const { text, costUsd } = await writeWithClaude({ prompt, system: 'You write clear, accurate git commit messages.', model: opts.model, cwd });
+      const [subject, ...body] = text.split('\n');
+      const message = [subject.startsWith(key) ? subject : `${key}: ${subject}`, ...body].join('\n');
+      appendLog(key, opts.stage, {
+        ts: new Date().toISOString(), kind: 'system', text: `📝 Wrote the commit message from the changes (${opts.model} · $${costUsd.toFixed(2)}): ${message.split('\n')[0]}`,
+      });
+      return message;
+    } catch (err) {
+      appendLog(key, opts.stage, {
+        ts: new Date().toISOString(), kind: 'system', isError: true,
+        text: `Couldn't write a commit message (${(err as Error).message}), so the commit uses the ticket title.`,
+      });
+      return fallback;
+    }
+  });
+}
+
 /**
  * For a ticket that skipped Review: asks Claude (Review's model, low effort) to write the PR from the
  * ticket and the branch's diff. Saved per commit, so retrying after a failed push doesn't write it again.
@@ -758,36 +928,23 @@ async function writePrDescription(key: string, card: Card): Promise<{ title: str
     "Don't invent details.\n\n" +
     context;
 
-  const def = getStages().find((s) => s.id === 'review')!;
-  const model = card.overrides.review?.model || def.model;
-  const settings = getSettings();
-  const env: Record<string, string | undefined> = { ...process.env, CLAUDE_AGENT_SDK_CLIENT_APP: 'flowboard/0.1.0' };
-  if (settings.anthropicApiKey) env.ANTHROPIC_API_KEY = settings.anthropicApiKey;
-  const q = query({
-    prompt,
-    options: {
-      model, effort: 'low', tools: [], settingSources: [], cwd: card.worktreePath!, env, persistSession: false,
-      systemPrompt: 'You write clear, accurate pull request descriptions for code reviewers.',
-    },
+  const model = stageModel(card, 'review');
+  const { text, costUsd } = await writeWithClaude({
+    prompt, model, cwd: card.worktreePath!, system: 'You write clear, accurate pull request descriptions for code reviewers.',
+  }).catch((err: Error) => {
+    throw new Error(`Couldn't write the PR description (${err.message}). Nothing was pushed.`);
   });
-  let text = '';
-  for await (const msg of q) {
-    if (msg.type === 'rate_limit_event') recordRateLimit(msg.rate_limit_info);
-    if (msg.type !== 'result') continue;
-    recordRun(undefined, msg.modelUsage);
-    if (msg.subtype !== 'success') throw new Error(`Couldn't write the PR description (${msg.subtype}). Nothing was pushed.`);
-    text = msg.result.trim().replace(/^```(?:markdown|md)?\n([\s\S]*?)\n```$/, '$1');
-    appendLog(key, 'testing', {
-      ts: new Date().toISOString(), kind: 'system', text: `📝 Wrote the PR description from the ticket and the diff (${model} · $${msg.total_cost_usd.toFixed(2)})`,
-    });
-  }
+  appendLog(key, 'testing', {
+    ts: new Date().toISOString(), kind: 'system', text: `📝 Wrote the PR description from the ticket and the diff (${model} · $${costUsd.toFixed(2)})`,
+  });
   const pr = splitPr(text, key);
   if (!pr.body) throw new Error("Couldn't write the PR description: Claude's reply was empty. Nothing was pushed.");
   fs.writeFileSync(saved, JSON.stringify({ head: changes.head, ...pr }, null, 2));
   return pr;
 }
 
-const openingPr = new Set<string>();
+/** Tickets with a push in progress (opening the PR, or pushing to it). */
+const pushing = new Set<string>();
 
 /**
  * Pushes the branch and opens a draft PR. Review's output is the description; a ticket that skipped
@@ -797,15 +954,17 @@ export async function openPr(key: string): Promise<string> {
   const card = getCard(key);
   if (!card) throw new Error(`Unknown card ${key}`);
   if (active.has(key)) throw new Error(`${key} is running.`);
-  if (openingPr.has(key)) throw new Error(`${key}'s PR is already being opened.`);
+  if (pushing.has(key)) throw new Error(`${key} is already being pushed.`);
   if (!card.worktreePath || !card.branch || !card.baseBranch) throw new Error('Run Build first: the PR is opened from its branch.');
   const review = readOutput(key, 'review')?.trim();
   const tested = card.runs.testing?.status === 'done' && card.runs.testing.verdict?.code === 'PASSED';
   if (!review && !tested) throw new Error('Run Review (its output becomes the PR description), or pass Testing, first.');
 
-  openingPr.add(key);
+  pushing.add(key);
   try {
-    await commitAll(card.worktreePath, review ? `${key}: review fixes` : `${key}: ${card.ticket.summary}`);
+    await commitLeftovers(key, card.worktreePath, {
+      stage: tested ? 'testing' : 'review', model: stageModel(card, 'review'), summary: card.ticket.summary, notes: review ?? readOutput(key, 'build') ?? '',
+    });
     if ((await commitsAhead(card.worktreePath, card.baseBranch)) === 0) throw new Error('The branch has no commits to open a PR with.');
     const pr = review ? splitPr(review, key) : await writePrDescription(key, card);
     const body = `${pr.body}\n\n---\nJira: ${card.ticket.url}\n\n_Opened from Flowboard._`;
@@ -819,7 +978,65 @@ export async function openPr(key: string): Promise<string> {
     appendLog(key, tested ? 'testing' : 'review', { ts: new Date().toISOString(), kind: 'result', text: `Draft PR opened: ${url}` });
     return url;
   } finally {
-    openingPr.delete(key);
+    pushing.delete(key);
+  }
+}
+
+/** A card whose open PR can take a push now: nothing running, PR still open, worktree there. */
+function pushableCard(key: string): Card & { worktreePath: string; branch: string; baseBranch: string; prUrl: string } {
+  const card = getCard(key);
+  if (!card) throw new Error(`Unknown card ${key}`);
+  if (!card.prUrl) throw new Error(`${key} has no PR yet. Open one with "Push & open draft PR" first.`);
+  if (card.prState === 'MERGED' || card.prState === 'CLOSED') throw new Error(`${key}'s PR is ${card.prState.toLowerCase()}, so there's nothing to push to.`);
+  const busy = active.get(key)?.stage ?? STAGE_IDS.find((s) => isActiveStatus(card.runs[s]?.status));
+  if (busy) throw new Error(`${key}'s ${busy} agent is still working. Wait for it to finish (or stop it) before pushing.`);
+  if (pushing.has(key)) throw new Error(`${key} is already being pushed.`);
+  if (!card.worktreePath || !fs.existsSync(card.worktreePath) || !card.branch || !card.baseBranch) {
+    throw new Error(`${key}'s worktree is gone, so there's nothing to push from.`);
+  }
+  return card as Card & { worktreePath: string; branch: string; baseBranch: string; prUrl: string };
+}
+
+/** What "Push to PR" would do: files to commit first, commits to add, and commits on GitHub it would replace. */
+export async function previewPush(key: string): Promise<PushPreview> {
+  const card = pushableCard(key);
+  const [uncommitted, cmp] = await Promise.all([uncommittedFiles(card.worktreePath), comparePushed(card.worktreePath, card.branch, card.baseBranch)]);
+  return { branch: card.branch, prUrl: card.prUrl, uncommitted, ...cmp };
+}
+
+/**
+ * Pushes the branch's new commits to its open PR, committing leftovers first. If the branch was amended or
+ * rebased, the push replaces GitHub's commits, but only if GitHub still has `expectedRemote`: the copy the
+ * user saw in the preview. Returns a line for the user.
+ */
+export async function pushToPr(key: string, expectedRemote: string | null): Promise<string> {
+  const card = pushableCard(key);
+  pushing.add(key);
+  try {
+    const stage = (STAGE_IDS as readonly string[]).includes(card.column) && card.runs[card.column as StageId]
+      ? (card.column as StageId)
+      : [...STAGE_IDS].reverse().find((s) => card.runs[s]) ?? 'build';
+    await commitLeftovers(key, card.worktreePath, {
+      stage, model: stageModel(card, 'build'), summary: card.ticket.summary, notes: readOutput(key, 'build') ?? '',
+    });
+    const cmp = await comparePushed(card.worktreePath, card.branch, card.baseBranch);
+    if (cmp.remote !== expectedRemote) {
+      throw new Error(`${card.branch} changed on GitHub since you checked. Click Push to PR again to see what's there now.`);
+    }
+    if (!cmp.ahead.length && !cmp.replaced.length) throw new Error('Nothing new to push: the PR already has the latest commit.');
+    await pushBranch(card.worktreePath, card.branch, cmp.replaced.length ? cmp.remote! : undefined);
+    const n = (k: number) => `${k} commit${k === 1 ? '' : 's'}`;
+    const summary = cmp.replaced.length
+      ? `Pushed to the PR, replacing ${n(cmp.replaced.length)} on GitHub with ${n(cmp.ahead.length)}`
+      : `Pushed ${n(cmp.ahead.length)} to the PR`;
+    const list = (title: string, commits: string[]) => (commits.length ? `\n${title}:\n${commits.map((c) => `  ${c}`).join('\n')}` : '');
+    appendLog(key, stage, {
+      ts: new Date().toISOString(), kind: 'result',
+      text: `⬆ ${summary}: ${card.prUrl}${list('Added', cmp.ahead)}${list('Replaced', cmp.replaced)}`,
+    });
+    return `${summary}.`;
+  } finally {
+    pushing.delete(key);
   }
 }
 

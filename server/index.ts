@@ -19,7 +19,7 @@ import { answerQuestion } from './questions.ts';
 import { cancelGhLogin, getGhLoginState, ghLogout, openTerminalLogin, startGhLogin } from './github-auth.ts';
 import { discoverSkills } from './skills.ts';
 import { getUsageSummary, refreshPlanUsage } from './usage.ts';
-import { openPr, pauseStage, resetCard, resumeInterruptedRuns, resumeStage, steerStage, stopStage } from './runner.ts';
+import { openPr, pauseStage, previewPush, pushToPr, resetCard, resumeInterruptedRuns, resumeStage, steerStage, stopStage } from './runner.ts';
 import { checkPullRequests, cleanupNow, initCleanup } from './cleanup.ts';
 import { clearHistory, getHistory } from './telegram/history.ts';
 import { listChatRuns, stopChatRun } from './chat-runs.ts';
@@ -185,6 +185,14 @@ app.put('/api/cards/:key/yolo', async (c) => {
 });
 
 app.post('/api/cards/:key/pr', async (c) => c.json({ url: await openPr(cardParam(c)) }));
+
+app.get('/api/cards/:key/push', async (c) => c.json(await previewPush(cardParam(c))));
+
+app.post('/api/cards/:key/push', async (c) => {
+  const { remote } = await c.req.json<{ remote: string | null }>();
+  if (remote !== null && typeof remote !== 'string') throw new Error('Check what will be pushed first.');
+  return c.json({ result: await pushToPr(cardParam(c), remote) });
+});
 
 app.post('/api/cards/:key/cleanup', async (c) => c.json({ result: await cleanupNow(cardParam(c)) }));
 

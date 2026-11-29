@@ -2,7 +2,7 @@
 import type { Card, Column, RunStatus, StageId, StageRun } from '../../shared/types.ts';
 import { COLUMNS, isActiveStatus, MODEL_OPTIONS, STAGE_IDS } from '../../shared/types.ts';
 import { getCard, getSettings, getStages, listCards, readLog, readOutput } from '../store.ts';
-import { isRunning, openPr, pauseStage, resumeStage, steerStage, stopStage } from '../runner.ts';
+import { isRunning, openPr, pauseStage, previewPush, pushToPr, resumeStage, steerStage, stopStage } from '../runner.ts';
 import { userMessage, userMove, yoloOn } from '../pipeline.ts';
 import { getUsageSummary } from '../usage.ts';
 import { answerQuestion, pendingQuestion } from '../questions.ts';
@@ -195,6 +195,24 @@ export async function openPullRequest(ref: string): Promise<string> {
   const card = resolveTicket(ref);
   const url = await openPr(card.key);
   return `Draft PR opened for ${card.key}: ${url}`;
+}
+
+/** What a push to the ticket's open PR would do, as a question to confirm, and the push itself. Throws if there's nothing to push. */
+export async function preparePush(ref: string): Promise<{ question: string; run: () => Promise<string> }> {
+  const card = resolveTicket(ref);
+  const p = await previewPush(card.key);
+  if (!p.uncommitted.length && !p.ahead.length && !p.replaced.length) throw new Error(`Nothing new to push: ${card.key}'s PR already has the latest commit.`);
+  const n = (k: number, what: string) => `${k} ${what}${k === 1 ? '' : 's'}`;
+  const lines = (items: string[]) => items.slice(0, 6).map((i) => `\n• ${i}`).join('') + (items.length > 6 ? `\n… and ${items.length - 6} more` : '');
+  const parts = [
+    p.uncommitted.length ? `First commits ${n(p.uncommitted.length, 'uncommitted file')}.` : '',
+    p.ahead.length ? `Adds ${n(p.ahead.length, 'commit')}:${lines(p.ahead)}` : '',
+    p.replaced.length ? `Replaces ${n(p.replaced.length, 'commit')} on GitHub (a force-push, as after an amend):${lines(p.replaced)}` : '',
+  ].filter(Boolean);
+  return {
+    question: `Push ${p.branch} to ${card.key}'s PR?\n\n${parts.join('\n\n')}`,
+    run: async () => `${card.key}: ${await pushToPr(card.key, p.remote)}`,
+  };
 }
 
 export function stageOutput(ref: string, stageName?: string, max = 3500): string {

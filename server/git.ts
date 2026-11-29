@@ -82,12 +82,27 @@ export async function removeWorktree(repo: string, worktree: string): Promise<vo
   await sh('git', ['worktree', 'remove', '--force', worktree], repo);
 }
 
-/** Commits anything the agent left uncommitted. Returns true if a commit was made. */
-export async function commitAll(cwd: string, message: string): Promise<boolean> {
+export interface StagedChanges {
+  stat: string;
+  /** '' if too big to read. */
+  diff: string;
+}
+
+/**
+ * Commits anything the agent left uncommitted. `message` can be written from the staged changes.
+ * Returns true if a commit was made.
+ */
+export async function commitAll(cwd: string, message: string | ((changes: StagedChanges) => Promise<string>)): Promise<boolean> {
   const status = await sh('git', ['status', '--porcelain'], cwd);
   if (!status) return false;
   await sh('git', ['add', '-A'], cwd);
-  await sh('git', ['commit', '-m', message], cwd);
+  const text = typeof message === 'string'
+    ? message
+    : await message({
+        stat: await sh('git', ['diff', '--cached', '--stat'], cwd),
+        diff: await sh('git', ['diff', '--cached'], cwd).catch(() => ''),
+      });
+  await sh('git', ['commit', '-F', '-'], cwd, text);
   return true;
 }
 
@@ -113,6 +128,19 @@ export async function branchChanges(cwd: string, base: string): Promise<{ head: 
   return { head, commits, stat, diff };
 }
 
+/**
+ * Changes the message of the branch's last commit and nothing else: with --only and no paths, staged and
+ * unstaged changes stay out of it. Refuses if the worktree isn't on `branch` or the commit is already in `base`.
+ */
+export async function rewordLastCommit(cwd: string, branch: string, base: string, message: string): Promise<{ from: string; to: string }> {
+  const current = await sh('git', ['rev-parse', '--abbrev-ref', 'HEAD'], cwd);
+  if (current !== branch) throw new Error(`The worktree is on ${current}, not the ticket's branch ${branch}.`);
+  if ((await commitsAhead(cwd, base)) === 0) throw new Error(`The branch has no commits of its own yet: its last commit belongs to ${base}.`);
+  const from = await sh('git', ['rev-parse', '--short', 'HEAD'], cwd);
+  await sh('git', ['commit', '--amend', '--only', '-F', '-'], cwd, message.trim() + '\n');
+  return { from, to: await sh('git', ['rev-parse', '--short', 'HEAD'], cwd) };
+}
+
 export async function commitsAhead(cwd: string, base: string): Promise<number> {
   return Number(await sh('git', ['rev-list', '--count', `${base}..HEAD`], cwd));
 }
@@ -136,6 +164,46 @@ export async function openDraftPr(opts: {
     if (existing) return existing;
     throw err;
   }
+}
+
+export interface PushComparison {
+  /** origin's copy of the branch, or null if origin doesn't have it. */
+  remote: string | null;
+  /** Commits a push would add ("abc1234 subject"), newest first. */
+  ahead: string[];
+  /** Commits on origin the local branch no longer has (after an amend or rebase): pushing replaces them. */
+  replaced: string[];
+}
+
+/** Fetches `branch` from origin and compares it with the worktree's HEAD, which must be on that branch. */
+export async function comparePushed(cwd: string, branch: string, base: string): Promise<PushComparison> {
+  const current = await sh('git', ['rev-parse', '--abbrev-ref', 'HEAD'], cwd);
+  if (current !== branch) throw new Error(`The worktree is on ${current}, not the PR's branch ${branch}. Switch it back before pushing.`);
+  let remote: string | null = null;
+  try {
+    await sh('git', ['fetch', 'origin', `+refs/heads/${branch}:refs/remotes/origin/${branch}`], cwd);
+    remote = await sh('git', ['rev-parse', `refs/remotes/origin/${branch}`], cwd);
+  } catch (err) {
+    if (!/couldn't find remote ref/i.test((err as Error).message)) throw err;
+  }
+  const subjects = async (range: string) => {
+    const out = await sh('git', ['log', '--format=%h %s', range], cwd);
+    return out ? out.split('\n') : [];
+  };
+  return {
+    remote,
+    ahead: await subjects(remote ? `${remote}..HEAD` : `${base}..HEAD`),
+    replaced: remote ? await subjects(`HEAD..${remote}`) : [],
+  };
+}
+
+/**
+ * Pushes HEAD to origin's `branch`. With `replace` (the commit origin is expected to have), overwrites it
+ * with --force-with-lease, so it fails instead if origin changed meanwhile. Without it, only a fast-forward works.
+ */
+export async function pushBranch(cwd: string, branch: string, replace?: string): Promise<void> {
+  const lease = replace ? [`--force-with-lease=refs/heads/${branch}:${replace}`] : [];
+  await sh('git', ['push', ...lease, 'origin', `HEAD:refs/heads/${branch}`], cwd);
 }
 
 export async function ghStatus(): Promise<{ ok: boolean; detail: string }> {
