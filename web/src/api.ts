@@ -73,19 +73,37 @@ const connectionListeners = new Set<(live: boolean) => void>();
 const resyncListeners = new Set<() => void>();
 let source: EventSource | null = null;
 let retryTimer: number | undefined;
+let quietTimer: number | undefined;
 let attempt = 0;
 let missedEvents = false;
+
+/** The server sends something at least every 10s (a ping if nothing else), so silence this long means a dead connection. */
+const QUIET_MS = 25_000;
 
 // One shared live connection to the server.
 // Browsers reconnect an EventSource by themselves, but give up for good if a reconnect gets an
 // error page (e.g. while `npm run dev` restarts the server). So we reconnect ourselves, and after
 // any gap we ask listeners to resync, since events sent during the gap are lost.
+// A connection can also die without an error, staying open with nothing coming through (a proxy
+// does this when the server restarts), so one that goes quiet is replaced too.
 function connect() {
   window.clearTimeout(retryTimer);
   source?.close();
   const es = new EventSource('/api/events');
   source = es;
+  const heard = () => {
+    window.clearTimeout(quietTimer);
+    quietTimer = window.setTimeout(() => {
+      if (source !== es) return;
+      missedEvents = true;
+      for (const l of connectionListeners) l(false);
+      connect();
+    }, QUIET_MS);
+  };
+  heard();
+  es.addEventListener('ping', heard);
   es.onopen = () => {
+    heard();
     attempt = 0;
     for (const l of connectionListeners) l(true);
     if (missedEvents) {
@@ -94,6 +112,7 @@ function connect() {
     }
   };
   es.onmessage = (msg) => {
+    heard();
     let event: ServerEvent;
     try {
       event = JSON.parse(msg.data) as ServerEvent;
@@ -107,7 +126,10 @@ function connect() {
     for (const l of connectionListeners) l(false);
     if (es.readyState === EventSource.CLOSED) {
       es.close();
-      if (source === es) source = null;
+      if (source === es) {
+        source = null;
+        window.clearTimeout(quietTimer);
+      }
       retryTimer = window.setTimeout(connect, Math.min(10_000, 500 * 2 ** attempt++));
     }
   };

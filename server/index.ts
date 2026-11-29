@@ -76,8 +76,9 @@ app.get('/api/events', (c) =>
     stream.onAbort(() => {
       bus.off('event', onEvent);
     });
+    // A ping at least every 10s: the page treats a connection that goes quiet for 25s as dead and reconnects.
     while (!stream.aborted) {
-      await stream.sleep(20_000);
+      await stream.sleep(10_000);
       await stream.writeSSE({ event: 'ping', data: '' });
     }
   }),

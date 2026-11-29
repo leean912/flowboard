@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { Card, LogEvent, StageDef, StageId, StageOverride } from '../../shared/types.ts';
 import { isActiveStatus, STAGE_IDS } from '../../shared/types.ts';
-import { api, subscribe } from './api.ts';
+import { api, onResync, subscribe } from './api.ts';
 import { EffortSelect, ModelSelect, SkillPicker } from './fields.tsx';
 import { TicketView } from './TicketView.tsx';
 import { QuestionPanel } from './Question.tsx';
@@ -345,8 +345,12 @@ function StageOutput({ card, stage, notify }: { card: Card; stage: StageId; noti
   const [editing, setEditing] = useState<string | null>(null);
   const [followUp, setFollowUp] = useState('');
   const logEnd = useRef<HTMLDivElement>(null);
+  const [resyncs, setResyncs] = useState(0);
 
-  // Load on open and whenever the run finishes or restarts.
+  // Activity lines sent while the live connection was down are lost: reload once it's back.
+  useEffect(() => onResync(() => setResyncs((n) => n + 1)), []);
+
+  // Load on open, whenever the run finishes or restarts, and after a reconnect.
   useEffect(() => {
     let live = true;
     api.stage(card.key, stage).then((d) => {
@@ -354,13 +358,16 @@ function StageOutput({ card, stage, notify }: { card: Card; stage: StageId; noti
       setOutput(d.output);
       setLog(d.log);
     }).catch((err: Error) => notify(err.message));
-    // A follow-up that was only answered keeps the Activity tab open, where the answer is.
-    if (run.status === 'done') setTab(run.replyOnly ? 'log' : 'output');
-    if (isActiveStatus(run.status)) setTab('log');
     return () => {
       live = false;
     };
-  }, [card.key, stage, run.status, run.startedAt, run.replyOnly, notify]);
+  }, [card.key, stage, run.status, run.startedAt, resyncs, notify]);
+
+  useEffect(() => {
+    // A follow-up that was only answered keeps the Activity tab open, where the answer is.
+    if (run.status === 'done') setTab(run.replyOnly ? 'log' : 'output');
+    if (isActiveStatus(run.status)) setTab('log');
+  }, [card.key, stage, run.status, run.startedAt, run.replyOnly]);
 
   useEffect(
     () =>

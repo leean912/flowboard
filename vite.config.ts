@@ -11,7 +11,21 @@ export default defineConfig(({ mode }) => {
     server: {
       host: '127.0.0.1',
       port: 5173,
-      proxy: { '/api': `http://127.0.0.1:${serverPort}` },
+      proxy: {
+        '/api': {
+          target: `http://127.0.0.1:${serverPort}`,
+          // If the server stops mid-response (`npm run dev` restarts it on every change), the proxy keeps
+          // the browser's side open with nothing coming through: the live updates go quiet and the board
+          // never shows it's offline. Close the browser's side too, so it reconnects and catches up.
+          configure: (proxy) => {
+            proxy.on('proxyRes', (proxyRes, _req, res) => {
+              proxyRes.on('close', () => {
+                if (!res.writableEnded) res.destroy();
+              });
+            });
+          },
+        },
+      },
     },
     build: { outDir: 'dist', emptyOutDir: true },
   };
