@@ -232,7 +232,8 @@ agents", "tell 890 to skip the docs") or use commands: `/todo /agents /board /mo
 Claude access and shows in the **Agents** bar while it answers; commands use none. Stopping an agent, opening a PR and
 pushing to it ("push 938's new commits") always ask you to confirm with buttons.
 
-Notifications (each can be turned off): a stage finished (with **▶ Move to next stage**), an agent asks
+Notifications (each can be turned off): a stage finished (with **▶ Move to next stage**, and after
+Build also **🧪 Test before Review**, which moves the ticket straight to Testing), an agent asks
 a question (tap an option or reply), a stage failed, YOLO stopped or finished, a PR was merged, plan
 usage passed 80%. **Reply to any of these** to talk to that ticket's agent.
 

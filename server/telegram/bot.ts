@@ -328,8 +328,8 @@ async function sendAgents() {
 // ---------- confirmations & buttons ----------
 
 /**
- * What can happen next after a stage, from the card's state right now: move on (and open the PR after
- * Review, or after Testing passes) once it's done, or re-run it if it failed or its tests failed. Nothing while one of the ticket's agents is running
+ * What can happen next after a stage, from the card's state right now: move on (after Build, also straight
+ * to Testing; and open the PR after Review, or after Testing passes) once it's done, or re-run it if it failed or its tests failed. Nothing while one of the ticket's agents is running
  * or after the card has moved past this stage, so buttons on older messages don't offer stale steps.
  */
 function nextStepButtons(key: string, stage: StageId): Keyboard {
@@ -346,6 +346,7 @@ function nextStepButtons(key: string, stage: StageId): Keyboard {
   const rows: Keyboard = [];
   const nextCol = A.nextColumn(stage);
   if (nextCol && A.isStage(nextCol)) rows.push([{ text: `▶ Move to ${A.columnTitle(nextCol)}`, callback_data: `mv|${key}|${nextCol}` }]);
+  if (stage === 'build') rows.push([{ text: '🧪 Test before Review', callback_data: `mv|${key}|testing` }]);
   if ((stage === 'review' || stage === 'testing') && !card.prUrl) rows.push([{ text: '🚀 Push & open draft PR', callback_data: `pr|${key}` }]);
   if (prOpen(card)) rows.push(pushRow(key));
   return rows;
